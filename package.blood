@@ -4,7 +4,7 @@
 /// - `web_feeds.sitemap`: Sitemap XML (`<urlset>`) and Sitemap Index (`<sitemapindex>`) parser & generator
 Package {
     name: "web_feeds"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     deps: [Dep { name: "xml", source: .Blood }]

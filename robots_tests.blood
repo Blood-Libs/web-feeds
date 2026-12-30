@@ -517,3 +517,35 @@ test "robots_split_specific_groups_and_percent_edge_cases" {
     assert normalize_pattern("/a b<c>") == "/a%20b%3Cc%3E"
     assert normalize_pattern("/a%2fb%c3%a9") == "/a%2Fb%C3%A9"
 }
+
+test "perf_opt_robots_fast_path_urls_wildcards_and_tiebreak" {
+    let txt: str = "User-agent: *\nDisallow: /private/\nAllow: /private/pub/\nDisallow: /a*a*a$\nAllow: /a*b*c*d$\nDisallow: /q?x=%27ok%27\nAllow: /tie/same\nDisallow: /tie/same\nDisallow: /fish*$\n"
+    let r: Robot = Robot.new("TestBot", txt)
+
+    // Fast-path clean ASCII URLs vs URLs falling back to full WHATWG normalization
+    assert !r.allowed("https://example.org/private/secret")
+    assert r.allowed("https://example.org/private/pub/doc.html")
+    assert !r.allowed("HTTPS://EXAMPLE.ORG/private/secret")
+    assert !r.allowed("https://example.org:443/private/secret")
+    assert !r.allowed("https://example.org/other/../private/secret")
+    assert r.allowed("https://example.org/private/pub/../pub/doc.html")
+    assert r.allowed("https://example.org?q=1")
+    assert r.allowed("https://example.org#frag")
+    // Single-quote in special-scheme query encodes to `%27` via fallback path
+    assert !r.allowed("https://example.org/q?x='ok'")
+
+    // Repeated-char wildcard backtracking & multi-segment SIMD `find_byte` jumps
+    assert !r.allowed("/axayaa")
+    assert !r.allowed("/aaa")
+    assert r.allowed("/axayaab")
+    assert r.allowed("/aXXbYYcZZd")
+    assert r.allowed("/abcd")
+
+    // Trailing `*` with `$` anchor
+    assert !r.allowed("/fish")
+    assert !r.allowed("/fish/deep/path")
+
+    // Equal-length tiebreak: `Allow` wins regardless of declaration order
+    assert r.allowed("/tie/same")
+    assert r.allowed("/tie/same/more")
+}

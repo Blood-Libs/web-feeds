@@ -61,6 +61,27 @@ pub fn Text.xhtml(content: str) -> Text {
     Text { content_type: "application/xhtml+xml", src: .None, content: content.trim() }
 }
 
+@inline
+priv fn trim_owned(move s: str) -> str {
+    let tv: view str = s.trim_view()
+    if tv.len() == s.len() { s } else { tv.to_owned() }
+}
+
+@inline
+priv fn text_plain_moved(move content: str) -> Text {
+    Text { content_type: "text/plain", src: .None, content: trim_owned(move content) }
+}
+
+@inline
+priv fn text_html_moved(move content: str) -> Text {
+    Text { content_type: "text/html", src: .None, content: trim_owned(move content) }
+}
+
+@inline
+priv fn text_xhtml_moved(move content: str) -> Text {
+    Text { content_type: "application/xhtml+xml", src: .None, content: trim_owned(move content) }
+}
+
 /// Semantic target of a link when known.
 @derive(Copy, Eq, Hash, Show)
 pub enum LinkTarget {
@@ -82,7 +103,21 @@ pub struct Link {
 
 /// Build a `Link`, resolving `href` against `base` when relative.
 pub fn Link.new(href: str, base: Option<str>) -> Link {
-    let resolved: str = resolve_uri(href.trim(), base)
+    let resolved: str = resolve_uri(href, base)
+    Link {
+        href: resolved,
+        target: .None,
+        rel: .None,
+        media_type: .None,
+        href_lang: .None,
+        title: .None,
+        length: .None,
+    }
+}
+
+@inline
+priv fn link_new_moved(move href: str, base: Option<str>) -> Link {
+    let resolved: str = resolve_uri_moved(move href, base)
     Link {
         href: resolved,
         target: .None,
@@ -129,6 +164,11 @@ pub fn Category.new(term: str) -> Category {
     Category { term: term.trim(), scheme: .None, label: .None, subcategories: [] }
 }
 
+@inline
+priv fn category_moved(move term: str) -> Category {
+    Category { term: trim_owned(move term), scheme: .None, label: .None, subcategories: [] }
+}
+
 /// Inline or externally linked full content of an entry.
 @derive(Eq, Show)
 pub struct Content {
@@ -154,6 +194,11 @@ pub struct Generator {
 /// Construct a `Generator` with trimmed content.
 pub fn Generator.new(content: str) -> Generator {
     Generator { content: content.trim(), uri: .None, version: .None }
+}
+
+@inline
+priv fn generator_moved(move content: str) -> Generator {
+    Generator { content: trim_owned(move content), uri: .None, version: .None }
 }
 
 /// Feed icon, logo, or thumbnail image.
@@ -429,11 +474,111 @@ pub fn Feed.new(feed_type: FeedType) -> Feed {
     }
 }
 
+/// True when `bs` is guaranteed to serialize identically under WHATWG `std.url.parse`:
+/// lowercase `http://` or `https://`, clean lowercase ASCII domain host (no port/userinfo/IPv4/punycode),
+/// explicit `/` path without dot-segments (`/.`) or percent/escape-needing bytes, and clean optional
+/// query/fragment. Avoids allocating a full `std.url.Url` struct for 99%+ of real feed URLs.
+priv fn is_canonical_http_url(bs: [u8]) -> bool {
+    let n: u64 = bs.len
+    if n < 10u64 { return false }
+    let auth_start: u64 = if std.bytes.eq(bs[0..8], "https://") {
+        8u64
+    } else if std.bytes.eq(bs[0..7], "http://") {
+        7u64
+    } else {
+        return false
+    }
+
+    // Validate lowercase ASCII domain host up to `/`
+    let i: u64 = auth_start
+    let label_start: u64 = auth_start
+    let prev_dot: bool = true
+    while i < n {
+        let c: u8 = bs[i]
+        if c == '/' { break }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+            prev_dot = false
+        } else if c == '.' {
+            if prev_dot { return false }
+            // Reject xn-- punycode labels from fast path
+            if i - label_start >= 4u64 && bs[label_start] == 'x' && bs[label_start + 1u64] == 'n'
+                && bs[label_start + 2u64] == '-' && bs[label_start + 3u64] == '-' {
+                return false
+            }
+            prev_dot = true
+            label_start = i + 1u64
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    if i == auth_start || i >= n || bs[i] != '/' || prev_dot {
+        return false
+    }
+    // Reject trailing-number IPv4 / xn-- in final host label: require final label starts with [a-z]
+    let last_first: u8 = bs[label_start]
+    if last_first < 'a' || last_first > 'z' { return false }
+    if i - label_start >= 4u64 && last_first == 'x' && bs[label_start + 1u64] == 'n'
+        && bs[label_start + 2u64] == '-' && bs[label_start + 3u64] == '-' {
+        return false
+    }
+
+    // Validate path, optional `?query`, optional `#fragment`
+    // state: 0 = path, 1 = query, 2 = fragment
+    let state: u8 = 0u8
+    let j: u64 = i
+    while j < n {
+        let c: u8 = bs[j]
+        if c <= 0x20u8 || c >= 0x7Fu8 || c == '"' || c == '<' || c == '>' || c == '\\' || c == '%' {
+            return false
+        }
+        if state == 0u8 {
+            if c == '?' {
+                state = 1u8
+            } else if c == '#' {
+                state = 2u8
+            } else if c == '`' || c == '{' || c == '}' {
+                return false
+            } else if c == '/' && j + 1u64 < n && bs[j + 1u64] == '.' {
+                return false
+            }
+        } else if state == 1u8 {
+            if c == '#' {
+                state = 2u8
+            } else if c == '\'' {
+                return false
+            }
+        } else if c == '`' {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
 /// Resolve `raw` against an optional `base` URL via WHATWG `std.url`. Falls back to `raw` if
 /// neither parses cleanly.
 pub fn resolve_uri(raw: str, base: Option<str>) -> str {
     let trimmed: view str = raw.trim_view()
     if trimmed.is_empty() { return "" }
+    let tb: [u8] = trimmed
+    if is_canonical_http_url(tb) {
+        return trimmed.to_owned()
+    }
+    resolve_uri_slow(trimmed, base)
+}
+
+priv fn resolve_uri_moved(move raw: str, base: Option<str>) -> str {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() { return "" }
+    let tb: [u8] = trimmed
+    if is_canonical_http_url(tb) {
+        return if trimmed.len() == raw.len() { raw } else { trimmed.to_owned() }
+    }
+    resolve_uri_slow(trimmed, base)
+}
+
+priv fn resolve_uri_slow(trimmed: view str, base: Option<str>) -> str {
     let parsed_abs: Option<str> = try {
         let u: std.url.Url = std.url.parse(trimmed)?
         .Some(u.text)
@@ -503,14 +648,13 @@ pub fn parse_npt_ms(text: str) -> Option<u64> {
 
     // Try H+:MM:SS(.f+)?
     let i: u64 = 0u64
-    let first_start: u64 = 0u64
     while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
-    if i == first_start { return .None }
+    if i == 0u64 { return .None }
 
     if i + 6u64 <= n && bs[i] == ':' && std.text.is_ascii_digit(bs[i + 1u64])
         && std.text.is_ascii_digit(bs[i + 2u64]) && bs[i + 3u64] == ':'
         && std.text.is_ascii_digit(bs[i + 4u64]) && std.text.is_ascii_digit(bs[i + 5u64]) {
-        let hours: u64 = parse_u64_clamped(bs[first_start..i], 4294967295u64)
+        let hours: u64 = parse_u64_clamped(bs[0..i], 4294967295u64)
         let mins: u64 = parse_u64_clamped(bs[i + 1u64..i + 3u64], 59u64)
         let secs: u64 = parse_u64_clamped(bs[i + 4u64..i + 6u64], 59u64)
         let base_secs: u64 = hours * 3600u64 + mins * 60u64 + secs
@@ -519,7 +663,7 @@ pub fn parse_npt_ms(text: str) -> Option<u64> {
     }
 
     // Fallback: npt-sec `S+(.f+)?`
-    let secs: u64 = parse_u64_or_zero(bs[first_start..i])
+    let secs: u64 = parse_u64_or_zero(bs[0..i])
     let ms: u64 = parse_frac_ms(bs, i)
     .Some(saturating_secs_plus_ms(secs, ms))
 }
@@ -546,12 +690,21 @@ pub fn parse_itunes_duration_ms(text: str) -> Option<u64> {
 }
 
 priv fn parse_u64_or_zero(bs: [u8]) -> u64 {
-    let s: str = std.text.from_utf8_lossy(bs)
-    std.num.parse_u64(s) catch {
-        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    if bs.len == 0u64 { return 0u64 }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        let c: u8 = bs[i]
+        if c < '0' || c > '9' { return 0u64 }
+        let d: u64 = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return 0u64 }
+        v = v * 10u64 + d
+        i += 1u64
     }
+    v
 }
 
+@inline
 priv fn parse_u64_clamped(bs: [u8], max_val: u64) -> u64 {
     let v: u64 = parse_u64_or_zero(bs)
     if v > max_val { max_val } else { v }
@@ -586,24 +739,21 @@ priv fn parse_person_name_email(raw: str) -> Person {
     if find_email_span(bs) is .Some((em_start, em_end)) {
         let email: str = std.text.from_utf8_lossy(bs[em_start..em_end])
 
-        // Strip optional `mailto:` directly preceding email
+        // Strip optional `mailto:` directly preceding email (zero allocation)
         let pre_end: u64 = em_start
-        if pre_end >= 7u64 {
-            let maybe_mailto: str = std.text.from_utf8_lossy(bs[pre_end - 7u64..pre_end])
-            if std.text.eq_ignore_ascii_case(maybe_mailto, "mailto:") {
-                pre_end -= 7u64
-            }
+        if pre_end >= 7u64 && std.bytes.eq_ignore_ascii_case(bs, pre_end - 7u64, pre_end, "mailto:") {
+            pre_end -= 7u64
         }
 
-        let prefix: str = strip_person_delims(std.text.from_utf8_lossy(bs[0..pre_end]))
-        let suffix: str = strip_person_delims(std.text.from_utf8_lossy(bs[em_end..n]))
+        let prefix: str = strip_person_delims_bytes(bs[0..pre_end])
+        let suffix: str = strip_person_delims_bytes(bs[em_end..n])
         let chosen: str = if prefix.len() > suffix.len() { prefix } else { suffix }
         let name: Option<str> = if chosen.is_empty() { .None } else { .Some(chosen) }
         return Person { name, uri: .None, email: .Some(email), role: .None }
     }
 
-    let trimmed: str = raw.trim()
-    let name: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    let trimmed: view str = raw.trim_view()
+    let name: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed.to_owned()) }
     Person { name, uri: .None, email: .None, role: .None }
 }
 
@@ -611,34 +761,38 @@ priv fn find_email_span(bs: [u8]) -> Option<(u64, u64)> {
     let n: u64 = bs.len
     let i: u64 = 0u64
     while i < n {
-        if bs[i] == '@' && i > 0u64 && i + 1u64 < n {
+        let at_pos: u64 = std.bytes.find_byte(bs, i, n, '@')
+        if at_pos >= n { return .None }
+        if at_pos > 0u64 && at_pos + 1u64 < n {
             // Walk left over valid email local-part chars `[A-Za-z0-9._%+-]`
-            let lo: u64 = i
+            let lo: u64 = at_pos
             while lo > 0u64 && is_email_local_byte(bs[lo - 1u64]) {
                 lo -= 1u64
             }
             // Walk right over valid domain chars `[A-Za-z0-9.-]`
-            let hi: u64 = i + 1u64
+            let hi: u64 = at_pos + 1u64
             while hi < n && is_email_domain_byte(bs[hi]) {
                 hi += 1u64
             }
             // Trim trailing dots from domain
-            while hi > i + 1u64 && bs[hi - 1u64] == '.' {
+            while hi > at_pos + 1u64 && bs[hi - 1u64] == '.' {
                 hi -= 1u64
             }
-            if lo < i && valid_email_domain(bs[i + 1u64..hi]) {
+            if lo < at_pos && valid_email_domain(bs[at_pos + 1u64..hi]) {
                 return .Some((lo, hi))
             }
         }
-        i += 1u64
+        i = at_pos + 1u64
     }
     .None
 }
 
+@inline
 priv fn is_email_local_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
 }
 
+@inline
 priv fn is_email_domain_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '.' || b == '-'
 }
@@ -665,7 +819,9 @@ priv fn valid_email_domain(dom: [u8]) -> bool {
 }
 
 /// Remove email framing delimiters (`< > ( ) [ ] « » （ ） ［ ］`) and trim whitespace.
-priv fn strip_person_delims(s: str) -> str {
+priv fn strip_person_delims_bytes(bs: [u8]) -> str {
+    if bs.len == 0u64 { return "" }
+    let s: str = std.text.from_utf8_lossy(bs)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
     for cp in s.chars() {
         let is_delim: bool = cp == '<' || cp == '>'
@@ -680,5 +836,5 @@ priv fn strip_person_delims(s: str) -> str {
             out.push_bytes(u8buf[0..n])
         }
     }
-    std.bytes.Bytes.into_str_lossy(move out).trim()
+    trim_owned(std.bytes.Bytes.into_str_lossy(move out))
 }

@@ -31,46 +31,78 @@ priv fn media_scope_empty() -> MediaScope {
 }
 
 priv fn handle_mediarss_element(
-    doc: web_feeds.XmlDoc,
+    mut doc: web_feeds.XmlDoc,
     idx: u64,
     mut scope: MediaScope,
     depth: u64,
 ) fails { FeedError } {
-    let el: view web_feeds.XmlElement = doc.elements[idx]
     if depth > MAX_MEDIA_DEPTH {
-        fail FeedError.DepthExceeded { at: el.byte_pos, limit: MAX_MEDIA_DEPTH }
+        fail FeedError.DepthExceeded { at: doc.elements[idx].byte_pos, limit: MAX_MEDIA_DEPTH }
     }
-    let local: str = el.local.clone()
-    if local == "group" {
-        let nested: MediaScope = media_scope_empty()
-        for cidx in doc.child_elements(idx) {
-            if is_mediarss_elem(doc.elements[cidx]) {
-                handle_mediarss_element(doc, cidx, mut nested, depth + 1u64)?
+    // Dispatch on `(local.len, local[0])` without cloning `el.local`
+    let tag_kind: u8 = classify_mediarss_tag(doc.elements[idx].local)
+    match tag_kind {
+        1u8 => {
+            // group
+            let nested: MediaScope = media_scope_empty()
+            let nc: u64 = doc.elements[idx].children.len()
+            let ci: u64 = 0u64
+            while ci < nc {
+                if doc.elements[idx].children[ci] is .Elem { index: cidx } {
+                    if is_mediarss_elem(doc.elements[cidx]) {
+                        handle_mediarss_element(mut doc, cidx, mut nested, depth + 1u64)?
+                    }
+                }
+                ci += 1u64
             }
-        }
-        scope.children.push(nested)
-    } else if local == "title" {
-        scope.title = handle_media_text_construct(doc, idx)?
-    } else if local == "content" {
-        handle_media_content(doc, idx, mut scope, depth)?
-    } else if local == "thumbnail" {
-        if handle_media_thumbnail(doc, idx) is .Some(t) {
-            scope.thumbnails.push(t)
-        }
-    } else if local == "description" {
-        scope.description = handle_media_text_construct(doc, idx)?
-    } else if local == "community" {
-        scope.community = .Some(handle_media_community(doc, idx))
-    } else if local == "credit" {
-        if handle_media_credit(doc, idx) is .Some(c) {
-            scope.credits.push(c)
-        }
-    } else if local == "text" {
-        if handle_media_caption(doc, idx) is .Some(mt) {
-            scope.texts.push(mt)
-        }
-    } else if local == "rating" {
-        scope.rating = handle_media_rating(doc, idx)
+            scope.children.push(move nested)
+        },
+        2u8 => scope.title = handle_media_text_construct(mut doc, idx)?,
+        3u8 => handle_media_content(mut doc, idx, mut scope, depth)?,
+        4u8 => {
+            if handle_media_thumbnail(doc, idx) is .Some(t) {
+                scope.thumbnails.push(move t)
+            }
+        },
+        5u8 => scope.description = handle_media_text_construct(mut doc, idx)?,
+        6u8 => scope.community = .Some(handle_media_community(doc, idx)),
+        7u8 => {
+            if handle_media_credit(mut doc, idx) is .Some(c) {
+                scope.credits.push(move c)
+            }
+        },
+        8u8 => {
+            if handle_media_caption(mut doc, idx) is .Some(mt) {
+                scope.texts.push(move mt)
+            }
+        },
+        9u8 => scope.rating = handle_media_rating(mut doc, idx),
+        _ => {},
+    }
+}
+
+priv fn classify_mediarss_tag(local: str) -> u8 {
+    let b: [u8] = local
+    match b.len {
+        4u64 => if std.bytes.eq(b, "text") { 8u8 } else { 0u8 },
+        5u64 => {
+            if b[0] == 'g' && std.bytes.eq(b, "group") { 1u8 }
+            else if b[0] == 't' && std.bytes.eq(b, "title") { 2u8 }
+            else { 0u8 }
+        },
+        6u64 => {
+            if b[0] == 'c' && std.bytes.eq(b, "credit") { 7u8 }
+            else if b[0] == 'r' && std.bytes.eq(b, "rating") { 9u8 }
+            else { 0u8 }
+        },
+        7u64 => if std.bytes.eq(b, "content") { 3u8 } else { 0u8 },
+        9u64 => {
+            if b[0] == 't' && std.bytes.eq(b, "thumbnail") { 4u8 }
+            else if b[0] == 'c' && std.bytes.eq(b, "community") { 6u8 }
+            else { 0u8 }
+        },
+        11u64 => if std.bytes.eq(b, "description") { 5u8 } else { 0u8 },
+        _ => 0u8,
     }
 }
 
@@ -92,9 +124,9 @@ priv fn emit_media_scope(scope: MediaScope, mut entry: Entry) {
             if mc.rating is .None && scope.rating is .Some(r) {
                 mc.rating = .Some(r.clone())
             }
-            mo.content.push(mc)
+            mo.content.push(move mc)
         }
-        entry.media.push(mo)
+        entry.media.push(move mo)
     }
 
     for child in scope.children {
@@ -115,7 +147,7 @@ priv fn merge_parent_media_scope(parent: MediaScope, mut child: MediaScope) {
 }
 
 priv fn handle_media_content(
-    doc: web_feeds.XmlDoc,
+    mut doc: web_feeds.XmlDoc,
     idx: u64,
     mut scope: MediaScope,
     depth: u64,
@@ -124,74 +156,114 @@ priv fn handle_media_content(
     let base: Option<str> = doc.elements[idx].xml_base.clone()
 
     for a in doc.elements[idx].attrs {
-        if a.local == "url" {
-            let u: str = resolve_uri(a.value, base)
-            if !u.is_empty() { mc.url = .Some(u) }
-        } else if a.local == "type" {
-            let t: str = a.value.trim()
-            if !t.is_empty() { mc.content_type = .Some(t) }
-        } else if a.local == "width" {
-            if parse_u32_opt(a.value) is .Some(w) { mc.width = .Some(w) }
-        } else if a.local == "height" {
-            if parse_u32_opt(a.value) is .Some(h) { mc.height = .Some(h) }
-        } else if a.local == "fileSize" {
-            if parse_u64_opt(a.value) is .Some(sz) { mc.size = .Some(sz) }
-        } else if a.local == "duration" {
-            if parse_u64_opt(a.value) is .Some(secs) { mc.duration_ms = .Some(secs * 1000u64) }
+        let ab: [u8] = a.local
+        match ab.len {
+            3u64 => if std.bytes.eq(ab, "url") {
+                let u: str = resolve_uri(a.value, base)
+                if !u.is_empty() { mc.url = .Some(move u) }
+            },
+            4u64 => if std.bytes.eq(ab, "type") {
+                let tv: view str = a.value.trim_view()
+                if !tv.is_empty() { mc.content_type = .Some(tv.to_owned()) }
+            },
+            5u64 => if std.bytes.eq(ab, "width") {
+                if parse_u32_opt(a.value) is .Some(w) { mc.width = .Some(w) }
+            },
+            6u64 => if std.bytes.eq(ab, "height") {
+                if parse_u32_opt(a.value) is .Some(h) { mc.height = .Some(h) }
+            },
+            8u64 => {
+                if ab[0] == 'f' && std.bytes.eq(ab, "fileSize") {
+                    if parse_u64_opt(a.value) is .Some(sz) { mc.size = .Some(sz) }
+                } else if ab[0] == 'd' && std.bytes.eq(ab, "duration") {
+                    if parse_u64_opt(a.value) is .Some(secs) { mc.duration_ms = .Some(secs * 1000u64) }
+                }
+            },
+            _ => {},
         }
     }
 
-    for cidx in doc.child_elements(idx) {
-        if !is_mediarss_elem(doc.elements[cidx]) { continue }
-        let local: str = doc.elements[cidx].local.clone()
-        if local == "player" {
-            if doc.elements[cidx].attr("url") is .Some(pu) {
-                let resolved: str = resolve_uri(pu.to_owned(), base)
-                if !resolved.is_empty() { mc.url = .Some(resolved) }
+    let nc: u64 = doc.elements[idx].children.len()
+    let ci: u64 = 0u64
+    while ci < nc {
+        if doc.elements[idx].children[ci] is .Elem { index: cidx } {
+            if is_mediarss_elem(doc.elements[cidx]) {
+                let lb: [u8] = doc.elements[cidx].local
+                let sub_kind: u8 = if lb.len == 6u64 && lb[0] == 'p' && std.bytes.eq(lb, "player") {
+                    1u8
+                } else if lb.len == 6u64 && lb[0] == 'r' && std.bytes.eq(lb, "rating") {
+                    2u8
+                } else if lb.len == 5u64 && std.bytes.eq(lb, "title") {
+                    3u8
+                } else if lb.len == 11u64 && std.bytes.eq(lb, "description") {
+                    4u8
+                } else if lb.len == 4u64 && std.bytes.eq(lb, "text") {
+                    5u8
+                } else if lb.len == 6u64 && lb[0] == 'c' && std.bytes.eq(lb, "credit") {
+                    6u8
+                } else {
+                    0u8
+                }
+                match sub_kind {
+                    1u8 => {
+                        if doc.elements[cidx].attr("url") is .Some(pu) {
+                            let resolved: str = resolve_uri(pu, base)
+                            if !resolved.is_empty() { mc.url = .Some(move resolved) }
+                        }
+                    },
+                    2u8 => mc.rating = handle_media_rating(mut doc, cidx),
+                    3u8 => {
+                        if scope.title is .None { scope.title = handle_media_text_construct(mut doc, cidx)? }
+                    },
+                    4u8 => {
+                        if scope.description is .None { scope.description = handle_media_text_construct(mut doc, cidx)? }
+                    },
+                    5u8 => {
+                        if handle_media_caption(mut doc, cidx) is .Some(mt) { scope.texts.push(move mt) }
+                    },
+                    6u8 => {
+                        if handle_media_credit(mut doc, cidx) is .Some(cr) { scope.credits.push(move cr) }
+                    },
+                    _ => handle_mediarss_element(mut doc, cidx, mut scope, depth + 1u64)?,
+                }
             }
-        } else if local == "rating" {
-            mc.rating = handle_media_rating(doc, cidx)
-        } else if local == "title" {
-            if scope.title is .None { scope.title = handle_media_text_construct(doc, cidx)? }
-        } else if local == "description" {
-            if scope.description is .None { scope.description = handle_media_text_construct(doc, cidx)? }
-        } else if local == "text" {
-            if handle_media_caption(doc, cidx) is .Some(mt) { scope.texts.push(mt) }
-        } else if local == "credit" {
-            if handle_media_credit(doc, cidx) is .Some(cr) { scope.credits.push(cr) }
-        } else {
-            handle_mediarss_element(doc, cidx, mut scope, depth + 1u64)?
         }
+        ci += 1u64
     }
 
     if mc.url is .Some(_) {
-        scope.content.push(mc)
+        scope.content.push(move mc)
     }
 }
 
 priv fn handle_media_community(doc: web_feeds.XmlDoc, idx: u64) -> MediaCommunity {
     let comm: MediaCommunity = MediaCommunity.empty()
-    for cidx in doc.child_elements(idx) {
-        if !is_mediarss_elem(doc.elements[cidx]) { continue }
-        let local: str = doc.elements[cidx].local.clone()
-        if local == "starRating" {
-            for a in doc.elements[cidx].attrs {
-                if a.local == "average" {
-                    if parse_f64_opt(a.value) is .Some(v) { comm.stars_avg = .Some(v) }
-                } else if a.local == "count" {
-                    if parse_u64_opt(a.value) is .Some(v) { comm.stars_count = .Some(v) }
-                } else if a.local == "min" {
-                    if parse_u64_opt(a.value) is .Some(v) { comm.stars_min = .Some(v) }
-                } else if a.local == "max" {
-                    if parse_u64_opt(a.value) is .Some(v) { comm.stars_max = .Some(v) }
+    for ch in doc.elements[idx].children {
+        if ch is .Elem { index: cidx } {
+            let cel: view web_feeds.XmlElement = doc.elements[cidx]
+            if !is_mediarss_elem(cel) { continue }
+            let lb: [u8] = cel.local
+            if lb.len == 10u64 && std.bytes.eq(lb, "starRating") {
+                for a in cel.attrs {
+                    let ab: [u8] = a.local
+                    if ab.len == 7u64 && std.bytes.eq(ab, "average") {
+                        if parse_f64_opt(a.value) is .Some(v) { comm.stars_avg = .Some(v) }
+                    } else if ab.len == 5u64 && std.bytes.eq(ab, "count") {
+                        if parse_u64_opt(a.value) is .Some(v) { comm.stars_count = .Some(v) }
+                    } else if ab.len == 3u64 && std.bytes.eq(ab, "min") {
+                        if parse_u64_opt(a.value) is .Some(v) { comm.stars_min = .Some(v) }
+                    } else if ab.len == 3u64 && std.bytes.eq(ab, "max") {
+                        if parse_u64_opt(a.value) is .Some(v) { comm.stars_max = .Some(v) }
+                    }
                 }
-            }
-        } else if local == "statistics" {
-            for a in doc.elements[cidx].attrs {
-                if a.local == "views" {
-                    if parse_u64_opt(a.value) is .Some(v) { comm.stats_views = .Some(v) }
-                } else if a.local == "favorites" {
-                    if parse_u64_opt(a.value) is .Some(v) { comm.stats_favorites = .Some(v) }
+            } else if lb.len == 10u64 && std.bytes.eq(lb, "statistics") {
+                for a in cel.attrs {
+                    let ab: [u8] = a.local
+                    if ab.len == 5u64 && std.bytes.eq(ab, "views") {
+                        if parse_u64_opt(a.value) is .Some(v) { comm.stats_views = .Some(v) }
+                    } else if ab.len == 9u64 && std.bytes.eq(ab, "favorites") {
+                        if parse_u64_opt(a.value) is .Some(v) { comm.stats_favorites = .Some(v) }
+                    }
                 }
             }
         }
@@ -199,18 +271,19 @@ priv fn handle_media_community(doc: web_feeds.XmlDoc, idx: u64) -> MediaCommunit
     comm
 }
 
-priv fn handle_media_credit(doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaCredit> {
-    let .Some(entity) = doc.trimmed_text(idx) else { return .None }
+priv fn handle_media_credit(mut doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaCredit> {
+    let .Some(entity) = doc.take_trimmed_text(idx) else { return .None }
     let cr: MediaCredit = MediaCredit.new(move entity)
     for a in doc.elements[idx].attrs {
-        if a.local == "role" { cr.role = .Some(a.value.clone()) }
-        else if a.local == "scheme" { cr.scheme = .Some(a.value.clone()) }
+        let ab: [u8] = a.local
+        if ab.len == 4u64 && std.bytes.eq(ab, "role") { cr.role = .Some(a.value.clone()) }
+        else if ab.len == 6u64 && std.bytes.eq(ab, "scheme") { cr.scheme = .Some(a.value.clone()) }
     }
     .Some(cr)
 }
 
-priv fn handle_media_rating(doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaRating> {
-    let .Some(val) = doc.trimmed_text(idx) else { return .None }
+priv fn handle_media_rating(mut doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaRating> {
+    let .Some(val) = doc.take_trimmed_text(idx) else { return .None }
     let scheme: str = if doc.elements[idx].attr("scheme") is .Some(s) {
         s.to_owned()
     } else {
@@ -219,21 +292,22 @@ priv fn handle_media_rating(doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaRati
     .Some(MediaRating.new(move scheme, move val))
 }
 
-priv fn handle_media_caption(doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaText> {
+priv fn handle_media_caption(mut doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaText> {
     let start_ms: Option<u64> = .None
     let end_ms: Option<u64> = .None
     let ct: str = "text/plain"
     for a in doc.elements[idx].attrs {
-        if a.local == "start" {
+        let ab: [u8] = a.local
+        if ab.len == 5u64 && std.bytes.eq(ab, "start") {
             if parse_npt_ms(a.value) is .Some(ms) { start_ms = .Some(ms) }
-        } else if a.local == "end" {
+        } else if ab.len == 3u64 && std.bytes.eq(ab, "end") {
             if parse_npt_ms(a.value) is .Some(ms) { end_ms = .Some(ms) }
-        } else if a.local == "type" {
+        } else if ab.len == 4u64 && std.bytes.eq(ab, "type") {
             if a.value == "html" { ct = "text/html" }
             else if a.value == "plain" { ct = "text/plain" }
         }
     }
-    let .Some(body) = doc.trimmed_text(idx) else { return .None }
+    let .Some(body) = doc.take_trimmed_text(idx) else { return .None }
     let txt: Text = Text { content_type: ct, src: .None, content: body }
     .Some(MediaText { text: txt, start_ms, end_ms })
 }
@@ -246,14 +320,15 @@ priv fn handle_media_thumbnail(doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaT
     let base: Option<str> = doc.elements[idx].xml_base.clone()
 
     for a in doc.elements[idx].attrs {
-        if a.local == "url" {
+        let ab: [u8] = a.local
+        if ab.len == 3u64 && std.bytes.eq(ab, "url") {
             let u: str = resolve_uri(a.value, base)
-            if !u.is_empty() { url = .Some(u) }
-        } else if a.local == "width" {
+            if !u.is_empty() { url = .Some(move u) }
+        } else if ab.len == 5u64 && std.bytes.eq(ab, "width") {
             if parse_u32_opt(a.value) is .Some(w) { width = .Some(w) }
-        } else if a.local == "height" {
+        } else if ab.len == 6u64 && std.bytes.eq(ab, "height") {
             if parse_u32_opt(a.value) is .Some(h) { height = .Some(h) }
-        } else if a.local == "time" {
+        } else if ab.len == 4u64 && std.bytes.eq(ab, "time") {
             if parse_npt_ms(a.value) is .Some(ms) { time_ms = .Some(ms) }
         }
     }
@@ -265,135 +340,203 @@ priv fn handle_media_thumbnail(doc: web_feeds.XmlDoc, idx: u64) -> Option<MediaT
     .Some(MediaThumbnail { image: img, time_ms })
 }
 
-priv fn handle_media_text_construct(doc: web_feeds.XmlDoc, idx: u64) -> Option<Text> fails { FeedError } {
-    let type_attr: str = if doc.elements[idx].attr("type") is .Some(v) {
-        v.to_owned()
+priv fn handle_media_text_construct(mut doc: web_feeds.XmlDoc, idx: u64) -> Option<Text> fails { FeedError } {
+    let ct: str = if doc.elements[idx].attr("type") is .Some(v) {
+        if v == "plain" || v == "text" {
+            "text/plain"
+        } else if v == "html" {
+            "text/html"
+        } else {
+            fail FeedError.UnknownMimeType { at: doc.elements[idx].byte_pos, mime: v.to_owned() }
+        }
     } else {
-        "plain"
-    }
-    let ct: str = if type_attr == "plain" || type_attr == "text" {
         "text/plain"
-    } else if type_attr == "html" {
-        "text/html"
-    } else {
-        fail FeedError.UnknownMimeType { at: doc.elements[idx].byte_pos, mime: type_attr }
     }
-    let .Some(content) = doc.trimmed_text(idx) else { return .None }
+    let .Some(content) = doc.take_trimmed_text(idx) else { return .None }
     .Some(Text { content_type: ct, src: .None, content })
 }
 
 /// Handle `<itunes:*>` elements at RSS `<channel>` level.
-priv fn handle_itunes_channel_element(doc: web_feeds.XmlDoc, idx: u64, mut feed: Feed) {
-    let local: str = doc.elements[idx].local.clone()
-    if local == "image" {
-        if doc.elements[idx].attr("href") is .Some(href) {
-            let u: str = resolve_uri(href.to_owned(), doc.elements[idx].xml_base.clone())
-            if !u.is_empty() && feed.logo is .None {
-                feed.logo = .Some(Image.new(move u))
+priv fn handle_itunes_channel_element(mut doc: web_feeds.XmlDoc, idx: u64, mut feed: Feed) {
+    let lb: [u8] = doc.elements[idx].local
+    let kind: u8 = match lb.len {
+        5u64 => {
+            if lb[0] == 'i' && std.bytes.eq(lb, "image") { 1u8 }
+            else if lb[0] == 'o' && std.bytes.eq(lb, "owner") { 5u8 }
+            else { 0u8 }
+        },
+        6u64 => if std.bytes.eq(lb, "author") { 4u8 } else { 0u8 },
+        7u64 => if std.bytes.eq(lb, "summary") { 6u8 } else { 0u8 },
+        8u64 => {
+            if lb[0] == 'c' && std.bytes.eq(lb, "category") { 2u8 }
+            else if lb[0] == 'e' && std.bytes.eq(lb, "explicit") { 3u8 }
+            else if lb[0] == 's' && std.bytes.eq(lb, "subtitle") { 6u8 }
+            else { 0u8 }
+        },
+        _ => 0u8,
+    }
+    match kind {
+        1u8 => {
+            if doc.elements[idx].attr("href") is .Some(href) {
+                let u: str = resolve_uri(href, doc.elements[idx].xml_base.clone())
+                if !u.is_empty() && feed.logo is .None {
+                    feed.logo = .Some(Image.new(move u))
+                }
             }
-        }
-    } else if local == "category" {
-        if handle_itunes_category(doc, idx, 0u64) is .Some(cat) {
-            feed.categories.push(cat)
-        }
-    } else if local == "explicit" {
-        if doc.trimmed_text(idx) is .Some(v) {
-            let low: str = std.text.ascii_lower_str(v)
-            if (low == "true" || low == "yes" || low == "explicit") && feed.rating is .None {
-                feed.rating = .Some(MediaRating.new("itunes", move low))
+        },
+        2u8 => {
+            if handle_itunes_category(doc, idx, 0u64) is .Some(cat) {
+                feed.categories.push(move cat)
             }
-        }
-    } else if local == "author" {
-        if doc.trimmed_text(idx) is .Some(raw) {
-            let p: Person = Person.parse(raw)
-            p.role = .Some("author")
-            feed.authors.push(p)
-        }
-    } else if local == "owner" {
-        if handle_itunes_owner(doc, idx) is .Some(owner) {
-            feed.contributors.push(owner)
-        }
-    } else if local == "subtitle" || local == "summary" {
-        if feed.description is .None {
-            if doc.trimmed_text(idx) is .Some(t) {
-                feed.description = .Some(Text.plain(t))
+        },
+        3u8 => {
+            if feed.rating is .None {
+                if doc.take_trimmed_text(idx) is .Some(v) {
+                    let low: str = std.text.ascii_lower_str(v)
+                    if low == "true" || low == "yes" || low == "explicit" {
+                        feed.rating = .Some(MediaRating.new("itunes", move low))
+                    }
+                }
             }
-        }
+        },
+        4u8 => {
+            if doc.take_trimmed_text(idx) is .Some(raw) {
+                let p: Person = Person.parse(raw)
+                p.role = .Some("author")
+                feed.authors.push(move p)
+            }
+        },
+        5u8 => {
+            if handle_itunes_owner(mut doc, idx) is .Some(owner) {
+                feed.contributors.push(move owner)
+            }
+        },
+        6u8 => {
+            if feed.description is .None {
+                if doc.take_trimmed_text(idx) is .Some(t) {
+                    feed.description = .Some(text_plain_moved(move t))
+                }
+            }
+        },
+        _ => {},
     }
 }
 
 /// Handle `<itunes:*>` elements at RSS `<item>` level.
-priv fn handle_itunes_item_element(doc: web_feeds.XmlDoc, idx: u64, mut mo: MediaObject) {
-    let local: str = doc.elements[idx].local.clone()
-    if local == "title" {
-        if doc.trimmed_text(idx) is .Some(t) { mo.title = .Some(Text.plain(t)) }
-    } else if local == "image" {
-        if doc.elements[idx].attr("href") is .Some(href) {
-            let u: str = resolve_uri(href.to_owned(), doc.elements[idx].xml_base.clone())
-            if !u.is_empty() {
-                mo.thumbnails.push(MediaThumbnail.new(Image.new(move u)))
-            }
-        }
-    } else if local == "duration" {
-        if doc.trimmed_text(idx) is .Some(raw) {
-            if parse_itunes_duration_ms(raw) is .Some(ms) {
-                mo.duration_ms = .Some(ms)
-            }
-        }
-    } else if local == "author" {
-        if doc.trimmed_text(idx) is .Some(raw) {
-            mo.credits.push(MediaCredit.new(move raw))
-        }
-    } else if local == "summary" || local == "subtitle" {
-        if mo.description is .None {
-            if doc.trimmed_text(idx) is .Some(t) { mo.description = .Some(Text.plain(t)) }
-        }
-    } else if local == "episode" {
-        if doc.trimmed_text(idx) is .Some(raw) {
-            if parse_f64_opt(raw) is .Some(num) {
-                let display: Option<str> = if doc.elements[idx].attr("display") is .Some(d) {
-                    .Some(d.to_owned())
-                } else {
-                    .None
+priv fn handle_itunes_item_element(mut doc: web_feeds.XmlDoc, idx: u64, mut mo: MediaObject) {
+    let lb: [u8] = doc.elements[idx].local
+    let kind: u8 = match lb.len {
+        5u64 => {
+            if lb[0] == 't' && std.bytes.eq(lb, "title") { 1u8 }
+            else if lb[0] == 'i' && std.bytes.eq(lb, "image") { 2u8 }
+            else { 0u8 }
+        },
+        6u64 => {
+            if lb[0] == 'a' && std.bytes.eq(lb, "author") { 4u8 }
+            else if lb[0] == 's' && std.bytes.eq(lb, "season") { 7u8 }
+            else { 0u8 }
+        },
+        7u64 => {
+            if lb[0] == 's' && std.bytes.eq(lb, "summary") { 5u8 }
+            else if lb[0] == 'e' && std.bytes.eq(lb, "episode") { 6u8 }
+            else { 0u8 }
+        },
+        8u64 => {
+            if lb[0] == 'd' && std.bytes.eq(lb, "duration") { 3u8 }
+            else if lb[0] == 's' && std.bytes.eq(lb, "subtitle") { 5u8 }
+            else { 0u8 }
+        },
+        _ => 0u8,
+    }
+    match kind {
+        1u8 => {
+            if doc.take_trimmed_text(idx) is .Some(t) { mo.title = .Some(text_plain_moved(move t)) }
+        },
+        2u8 => {
+            if doc.elements[idx].attr("href") is .Some(href) {
+                let u: str = resolve_uri(href, doc.elements[idx].xml_base.clone())
+                if !u.is_empty() {
+                    mo.thumbnails.push(MediaThumbnail.new(Image.new(move u)))
                 }
-                mo.episode = .Some(Episode { display, number: num })
             }
-        }
-    } else if local == "season" {
-        if doc.trimmed_text(idx) is .Some(raw) {
-            if parse_u32_opt(raw) is .Some(num) {
-                let name: Option<str> = if doc.elements[idx].attr("name") is .Some(n) {
-                    .Some(n.to_owned())
-                } else {
-                    .None
+        },
+        3u8 => {
+            if doc.take_trimmed_text(idx) is .Some(raw) {
+                if parse_itunes_duration_ms(raw) is .Some(ms) {
+                    mo.duration_ms = .Some(ms)
                 }
-                mo.season = .Some(Season { name, number: num })
             }
-        }
+        },
+        4u8 => {
+            if doc.take_trimmed_text(idx) is .Some(raw) {
+                mo.credits.push(MediaCredit.new(move raw))
+            }
+        },
+        5u8 => {
+            if mo.description is .None {
+                if doc.take_trimmed_text(idx) is .Some(t) { mo.description = .Some(text_plain_moved(move t)) }
+            }
+        },
+        6u8 => {
+            if doc.take_trimmed_text(idx) is .Some(raw) {
+                if parse_f64_opt(raw) is .Some(num) {
+                    let display: Option<str> = if doc.elements[idx].attr("display") is .Some(d) {
+                        .Some(d.to_owned())
+                    } else {
+                        .None
+                    }
+                    mo.episode = .Some(Episode { display, number: num })
+                }
+            }
+        },
+        7u8 => {
+            if doc.take_trimmed_text(idx) is .Some(raw) {
+                if parse_u32_opt(raw) is .Some(num) {
+                    let name: Option<str> = if doc.elements[idx].attr("name") is .Some(n) {
+                        .Some(n.to_owned())
+                    } else {
+                        .None
+                    }
+                    mo.season = .Some(Season { name, number: num })
+                }
+            }
+        },
+        _ => {},
     }
 }
 
 priv fn handle_itunes_category(doc: web_feeds.XmlDoc, idx: u64, depth: u64) -> Option<Category> {
     if depth > MAX_MEDIA_DEPTH { return .None }
     let .Some(text_attr) = doc.elements[idx].attr("text") else { return .None }
-    let cat: Category = Category.new(text_attr.to_owned())
-    for cidx in doc.child_elements(idx) {
-        if is_itunes_elem(doc.elements[cidx]) && doc.elements[cidx].local == "category" {
-            if handle_itunes_category(doc, cidx, depth + 1u64) is .Some(sub) {
-                cat.subcategories.push(sub)
+    let cat: Category = Category.new(text_attr)
+    for ch in doc.elements[idx].children {
+        if ch is .Elem { index: cidx } {
+            let cel: view web_feeds.XmlElement = doc.elements[cidx]
+            if is_itunes_elem(cel) && cel.local == "category" {
+                if handle_itunes_category(doc, cidx, depth + 1u64) is .Some(sub) {
+                    cat.subcategories.push(move sub)
+                }
             }
         }
     }
     .Some(cat)
 }
 
-priv fn handle_itunes_owner(doc: web_feeds.XmlDoc, idx: u64) -> Option<Person> {
+priv fn handle_itunes_owner(mut doc: web_feeds.XmlDoc, idx: u64) -> Option<Person> {
     let name: Option<str> = .None
     let email: Option<str> = .None
-    for cidx in doc.child_elements(idx) {
-        let local: str = doc.elements[cidx].local.clone()
-        if local == "name" { name = doc.trimmed_text(cidx) }
-        else if local == "email" { email = doc.trimmed_text(cidx) }
+    let nc: u64 = doc.elements[idx].children.len()
+    let ci: u64 = 0u64
+    while ci < nc {
+        if doc.elements[idx].children[ci] is .Elem { index: cidx } {
+            let lb: [u8] = doc.elements[cidx].local
+            if lb.len == 4u64 && std.bytes.eq(lb, "name") {
+                name = doc.take_trimmed_text(cidx)
+            } else if lb.len == 5u64 && std.bytes.eq(lb, "email") {
+                email = doc.take_trimmed_text(cidx)
+            }
+        }
+        ci += 1u64
     }
     if name is .Some(n) && email is .Some(e) {
         let p: Person = Person.parse(n)
@@ -410,24 +553,26 @@ priv fn handle_rss_enclosure(doc: web_feeds.XmlDoc, idx: u64, mut mo: MediaObjec
     let mc: MediaContent = MediaContent.empty()
     let base: Option<str> = doc.elements[idx].xml_base.clone()
     for a in doc.elements[idx].attrs {
-        if a.local == "url" {
+        let ab: [u8] = a.local
+        if ab.len == 3u64 && std.bytes.eq(ab, "url") {
             let u: str = resolve_uri(a.value, base)
-            if !u.is_empty() { mc.url = .Some(u) }
-        } else if a.local == "length" {
+            if !u.is_empty() { mc.url = .Some(move u) }
+        } else if ab.len == 6u64 && std.bytes.eq(ab, "length") {
             if parse_u64_opt(a.value) is .Some(sz) { mc.size = .Some(sz) }
-        } else if a.local == "type" {
-            let t: str = a.value.trim()
-            if !t.is_empty() { mc.content_type = .Some(t) }
+        } else if ab.len == 4u64 && std.bytes.eq(ab, "type") {
+            let tv: view str = a.value.trim_view()
+            if !tv.is_empty() { mc.content_type = .Some(tv.to_owned()) }
         }
     }
     if mc.url is .Some(_) {
-        mo.content.push(mc)
+        mo.content.push(move mc)
     }
 }
 
 /// Merge RSS enclosure and non-episodic iTunes metadata into a MediaRSS object when present,
 /// deduplicating `MediaContent` by URL or `(size, content_type)` (matching `feed-rs`).
 priv fn postprocess_media(mut objects: Vec<MediaObject>) {
+    if objects.len() <= 1u64 { return }
     let mrss_idx_opt: Option<u64> = for i in 0u64..objects.len() {
         if objects[i].source is .Some(.MediaRss) { break .Some(i) }
     } else {
@@ -436,7 +581,7 @@ priv fn postprocess_media(mut objects: Vec<MediaObject>) {
     let .Some(mrss_idx) = mrss_idx_opt else { return }
 
     let target: MediaObject = objects[mrss_idx].clone()
-    let kept: Vec<MediaObject> = []
+    let kept: Vec<MediaObject> = Vec.with_capacity<MediaObject>(objects.len())
     for i in 0u64..objects.len() {
         if i == mrss_idx { continue }
         let obj: MediaObject = objects[i].clone()
@@ -445,10 +590,10 @@ priv fn postprocess_media(mut objects: Vec<MediaObject>) {
         } else if obj.source is .Some(.Itunes) && obj.season is .None && obj.episode is .None {
             merge_media_object(obj, mut target)
         } else {
-            kept.push(obj)
+            kept.push(move obj)
         }
     }
-    kept.push(target)
+    kept.push(move target)
     objects = kept
 }
 
@@ -477,34 +622,55 @@ priv fn merge_media_object(source: MediaObject, mut target: MediaObject) {
     if target.episode is .None { target.episode = source.episode.clone() }
 }
 
+@inline
 priv fn is_mediarss_elem(el: web_feeds.XmlElement) -> bool {
-    el.namespace_uri == "http://search.yahoo.com/mrss/"
-        || el.namespace_uri == "https://search.yahoo.com/mrss/"
-        || std.text.eq_ignore_ascii_case(el.prefix, "media")
+    let nb: [u8] = el.namespace_uri
+    if std.bytes.eq(nb, "http://search.yahoo.com/mrss/") || std.bytes.eq(nb, "https://search.yahoo.com/mrss/") { return true }
+    let pb: [u8] = el.prefix
+    pb.len == 5u64 && std.bytes.eq_ignore_ascii_case(pb, 0u64, 5u64, "media")
 }
 
+@inline
 priv fn is_itunes_elem(el: web_feeds.XmlElement) -> bool {
-    el.namespace_uri == "http://www.itunes.com/dtds/podcast-1.0.dtd"
-        || el.namespace_uri == "https://www.itunes.com/dtds/podcast-1.0.dtd"
-        || std.text.eq_ignore_ascii_case(el.prefix, "itunes")
+    let nb: [u8] = el.namespace_uri
+    if std.bytes.eq(nb, "http://www.itunes.com/dtds/podcast-1.0.dtd") || std.bytes.eq(nb, "https://www.itunes.com/dtds/podcast-1.0.dtd") { return true }
+    let pb: [u8] = el.prefix
+    pb.len == 6u64 && std.bytes.eq_ignore_ascii_case(pb, 0u64, 6u64, "itunes")
 }
 
-priv fn parse_u64_opt(s: str) -> Option<u64> {
-    let t: str = s.trim()
-    try {
-        .Some(std.num.parse_u64(t)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => .None,
+priv fn parse_u64_bytes_opt(raw: [u8]) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len
+    while lo < hi && std.text.is_ascii_space(raw[lo]) { lo += 1u64 }
+    while hi > lo && std.text.is_ascii_space(raw[hi - 1u64]) { hi -= 1u64 }
+    if lo == hi { return .None }
+    let v: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+        i += 1u64
     }
+    .Some(v)
 }
 
+@inline
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    parse_u64_bytes_opt(bs)
+}
+
+@inline
 priv fn parse_u32_opt(s: str) -> Option<u32> {
     let .Some(v) = parse_u64_opt(s) else { return .None }
     if v <= 4294967295u64 { .Some(v.to_u32()) } else { .None }
 }
 
 priv fn parse_f64_opt(s: str) -> Option<f64> {
-    let t: str = s.trim()
+    let t: view str = s.trim_view()
     let v: f64 = try {
         std.num.parse_f64(t)?
     } catch {

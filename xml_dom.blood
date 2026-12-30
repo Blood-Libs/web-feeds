@@ -66,14 +66,117 @@ priv struct BaseEntry {
     priv uri: str
 }
 
+/// Intern common syndication & sitemap namespace URIs to static `str` literals so repeated
+/// element namespace resolution performs zero heap allocations.
+priv fn intern_ns_uri(move uri: str) -> str {
+    let b: [u8] = uri
+    match b.len {
+        24u64 => {
+            if std.bytes.eq(b, "http://purl.org/rss/1.0/") { "http://purl.org/rss/1.0/" }
+            else if std.bytes.eq(b, "http://purl.org/atom/ns#") { "http://purl.org/atom/ns#" }
+            else { uri }
+        },
+        27u64 => if std.bytes.eq(b, "http://www.w3.org/2005/Atom") { "http://www.w3.org/2005/Atom" } else { uri },
+        28u64 => if std.bytes.eq(b, "http://www.w3.org/1999/xhtml") { "http://www.w3.org/1999/xhtml" } else { uri },
+        29u64 => if std.bytes.eq(b, "http://search.yahoo.com/mrss/") { "http://search.yahoo.com/mrss/" } else { uri },
+        30u64 => if std.bytes.eq(b, "https://search.yahoo.com/mrss/") { "https://search.yahoo.com/mrss/" } else { uri },
+        32u64 => if std.bytes.eq(b, "http://purl.org/dc/elements/1.1/") { "http://purl.org/dc/elements/1.1/" } else { uri },
+        36u64 => if std.bytes.eq(b, "http://wellformedweb.org/CommentAPI/") { "http://wellformedweb.org/CommentAPI/" } else { uri },
+        40u64 => if std.bytes.eq(b, "http://purl.org/rss/1.0/modules/content/") { "http://purl.org/rss/1.0/modules/content/" } else { uri },
+        42u64 => {
+            if std.bytes.eq(b, "http://www.itunes.com/dtds/podcast-1.0.dtd") {
+                "http://www.itunes.com/dtds/podcast-1.0.dtd"
+            } else if std.bytes.eq(b, "http://www.google.com/schemas/sitemap/0.84") {
+                "http://www.google.com/schemas/sitemap/0.84"
+            } else {
+                uri
+            }
+        },
+        43u64 => {
+            if std.bytes.eq(b, "http://www.sitemaps.org/schemas/sitemap/0.9") {
+                "http://www.sitemaps.org/schemas/sitemap/0.9"
+            } else if std.bytes.eq(b, "https://www.itunes.com/dtds/podcast-1.0.dtd") {
+                "https://www.itunes.com/dtds/podcast-1.0.dtd"
+            } else if std.bytes.eq(b, "http://www.w3.org/1999/02/22-rdf-syntax-ns#") {
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            } else {
+                uri
+            }
+        },
+        46u64 => if std.bytes.eq(b, "http://www.google.com/schemas/sitemap-news/0.9") { "http://www.google.com/schemas/sitemap-news/0.9" } else { uri },
+        47u64 => {
+            if std.bytes.eq(b, "http://www.google.com/schemas/sitemap-image/1.1") {
+                "http://www.google.com/schemas/sitemap-image/1.1"
+            } else if std.bytes.eq(b, "http://www.google.com/schemas/sitemap-image/1.0") {
+                "http://www.google.com/schemas/sitemap-image/1.0"
+            } else {
+                uri
+            }
+        },
+        _ => uri,
+    }
+}
+
 /// Parse UTF-8 (or Latin-1 / Windows-1252 when declared in `<?xml encoding="..."?>`) bytes
 /// into a namespace-resolved `XmlDoc`. Strips a leading UTF-8 BOM if present.
 pub fn parse_xml_doc(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { XmlDocError } {
+    parse_xml_doc_core(raw, initial_base, false)?
+}
+
+/// Internal variant for syndication feeds and sitemaps that skips pure-indentation whitespace
+/// text nodes directly inside structural container elements (`rss`, `channel`, `item`, `feed`,
+/// `entry`, `author`, `contributor`, `image`, `RDF`, `group`, `community`, `urlset`, `url`,
+/// `sitemapindex`, `sitemap`).
+pub fn parse_xml_doc_compact(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { XmlDocError } {
+    parse_xml_doc_core(raw, initial_base, true)?
+}
+
+@inline
+priv fn is_ascii_ws_only(bs: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_structural_container_tag(local: [u8]) -> bool {
+    match local.len {
+        3u64 => std.bytes.eq(local, "rss") || std.bytes.eq(local, "url") || std.bytes.eq(local, "RDF"),
+        4u64 => std.bytes.eq(local, "item") || std.bytes.eq(local, "feed"),
+        5u64 => {
+            let b0: u8 = local[0]
+            (b0 == 'e' && std.bytes.eq(local, "entry"))
+                || (b0 == 'i' && std.bytes.eq(local, "image"))
+                || (b0 == 'g' && std.bytes.eq(local, "group"))
+        },
+        6u64 => std.bytes.eq(local, "author") || std.bytes.eq(local, "urlset"),
+        7u64 => {
+            let b0: u8 = local[0]
+            (b0 == 'c' && std.bytes.eq(local, "channel"))
+                || (b0 == 's' && std.bytes.eq(local, "sitemap"))
+        },
+        9u64 => std.bytes.eq(local, "community"),
+        11u64 => std.bytes.eq(local, "contributor"),
+        12u64 => std.bytes.eq(local, "sitemapindex"),
+        _ => false,
+    }
+}
+
+priv fn parse_xml_doc_core(
+    raw: [u8],
+    initial_base: Option<str>,
+    skip_container_ws: bool,
+) -> XmlDoc fails { XmlDocError } {
     let stripped: [u8] = strip_utf8_bom(raw)
     let transcoded: Vec<u8> = maybe_transcode_xml(stripped)
     let src: [u8] = if transcoded.is_empty() { stripped } else { transcoded.view_of() }
 
-    let base_stack: Vec<BaseEntry> = []
+    let base_stack: Vec<BaseEntry> = Vec.with_capacity<BaseEntry>(4u64)
     if initial_base is .Some(b) {
         let parsed: std.url.Url = std.url.parse(b) catch {
             std.Malformed { .. } => fail XmlDocError.InvalidBaseUri { at: 0, uri: b.clone() },
@@ -94,9 +197,10 @@ pub fn parse_xml_doc(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { Xml
     scanner.push(src)
     scanner.finish()
 
-    let elements: Vec<XmlElement> = []
-    let open_stack: Vec<u64> = []
-    let ns_stack: Vec<NsBinding> = []
+    let est_elems: u64 = src.len / 48u64 + 16u64
+    let elements: Vec<XmlElement> = Vec.with_capacity<XmlElement>(est_elems)
+    let open_stack: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    let ns_stack: Vec<NsBinding> = Vec.with_capacity<NsBinding>(8u64)
     let root_index: Option<u64> = .None
 
     loop {
@@ -118,20 +222,31 @@ pub fn parse_xml_doc(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { Xml
                         let elem_lang_attr: Option<str> = .None
                         let it: xml.Attributes = token.attrs(buf)
                         while it.next(buf) is .Some(a) {
-                            let qual: str = std.text.from_utf8_lossy(a.qualified(buf))
-                            let pref: str = std.text.from_utf8_lossy(a.prefix(buf))
-                            let loc: str = std.text.from_utf8_lossy(a.local(buf))
+                            let pref_b: [u8] = a.prefix(buf)
+                            let loc_b: [u8] = a.local(buf)
                             let val: str = a.value(buf)
-                            if qual == "xmlns" {
-                                ns_stack.push(NsBinding { depth, prefix: "", uri: val.clone() })
-                            } else if pref == "xmlns" {
-                                ns_stack.push(NsBinding { depth, prefix: loc.clone(), uri: val.clone() })
-                            } else {
-                                if qual == "xml:base" {
-                                    elem_base_attr = .Some(val.clone())
-                                } else if qual == "xml:lang" {
-                                    elem_lang_attr = .Some(val.clone())
+                            if pref_b.len == 0u64 {
+                                if loc_b.len == 5u64 && std.bytes.eq(loc_b, "xmlns") {
+                                    ns_stack.push(NsBinding { depth, prefix: "", uri: intern_ns_uri(move val) })
+                                } else {
+                                    let loc: str = std.text.from_utf8_lossy(loc_b)
+                                    let qual: str = loc.clone()
+                                    attrs.push(XmlAttr { qualified: qual, prefix: "", local: loc, value: val })
                                 }
+                            } else if pref_b.len == 5u64 && std.bytes.eq(pref_b, "xmlns") {
+                                let loc: str = std.text.from_utf8_lossy(loc_b)
+                                ns_stack.push(NsBinding { depth, prefix: loc, uri: intern_ns_uri(move val) })
+                            } else {
+                                if pref_b.len == 3u64 && std.bytes.eq(pref_b, "xml") {
+                                    if loc_b.len == 4u64 && std.bytes.eq(loc_b, "base") {
+                                        elem_base_attr = .Some(val.clone())
+                                    } else if loc_b.len == 4u64 && std.bytes.eq(loc_b, "lang") {
+                                        elem_lang_attr = .Some(val.clone())
+                                    }
+                                }
+                                let qual: str = std.text.from_utf8_lossy(a.qualified(buf))
+                                let pref: str = std.text.from_utf8_lossy(pref_b)
+                                let loc: str = std.text.from_utf8_lossy(loc_b)
                                 attrs.push(XmlAttr { qualified: qual, prefix: pref, local: loc, value: val })
                             }
                         }
@@ -140,10 +255,25 @@ pub fn parse_xml_doc(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { Xml
                             push_xml_base(mut base_stack, depth, raw_base, token.start)?
                         }
 
-                        let qname: str = std.text.from_utf8_lossy(token.qualified(buf))
-                        let pref: str = std.text.from_utf8_lossy(token.prefix(buf))
-                        let loc: str = std.text.from_utf8_lossy(token.local(buf))
-                        let ns_uri: str = resolve_ns(ns_stack, pref)
+                        let pref_b: [u8] = token.prefix(buf)
+                        let loc_b: [u8] = token.local(buf)
+                        let ns_uri: str = if ns_stack.is_empty() {
+                            ""
+                        } else {
+                            resolve_ns_bytes(ns_stack, pref_b)
+                        }
+                        let (qname, pref, loc): (str, str, str) = if pref_b.len == 0u64 {
+                            let l: str = std.text.from_utf8_lossy(loc_b)
+                            let q: str = l.clone()
+                            (q, "", l)
+                        } else {
+                            (
+                                std.text.from_utf8_lossy(token.qualified(buf)),
+                                std.text.from_utf8_lossy(pref_b),
+                                std.text.from_utf8_lossy(loc_b),
+                            )
+                        }
+
                         let active_base: Option<str> = if base_stack.is_empty() {
                             .None
                         } else {
@@ -180,15 +310,16 @@ pub fn parse_xml_doc(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { Xml
                     },
                     .EndTag => {
                         if !open_stack.is_empty() {
-                            let close_local: str = std.text.from_utf8_lossy(token.local(buf))
+                            let close_local_b: [u8] = token.local(buf)
                             let top_idx: u64 = open_stack[open_stack.len() - 1u64]
-                            if elements[top_idx].local == close_local {
+                            let top_local_b: [u8] = elements[top_idx].local
+                            if std.bytes.eq(top_local_b, close_local_b) {
                                 let depth: u64 = open_stack.len()
                                 let _ = open_stack.pop() catch { NotFound {} => 0u64 }
                                 pop_scope(mut ns_stack, mut base_stack, depth)
                             } else {
                                 // Tolerate mismatched closing tag if an ancestor matches (real-world feeds)
-                                let found_pos: Option<u64> = find_open_ancestor(open_stack, elements, close_local)
+                                let found_pos: Option<u64> = find_open_ancestor_bytes(open_stack, elements, close_local_b)
                                 if found_pos is .Some(pos) {
                                     while open_stack.len() > pos {
                                         let depth: u64 = open_stack.len()
@@ -201,19 +332,30 @@ pub fn parse_xml_doc(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { Xml
                     },
                     .Text => {
                         if !open_stack.is_empty() {
-                            let decoded: str = xml.decode(token.content(buf))
-                            if !decoded.is_empty() {
+                            let raw_t: [u8] = token.content(buf)
+                            if raw_t.len > 0u64 {
                                 let parent_idx: u64 = open_stack[open_stack.len() - 1u64]
-                                elements[parent_idx].children.push(.Text { value: decoded })
+                                let skip_ws: bool = skip_container_ws
+                                    && is_ascii_ws_only(raw_t)
+                                    && is_structural_container_tag(elements[parent_idx].local)
+                                if !skip_ws {
+                                    let decoded: str = xml.decode(raw_t)
+                                    if !decoded.is_empty() {
+                                        elements[parent_idx].children.push(.Text { value: decoded })
+                                    }
+                                }
                             }
                         }
                     },
                     .Cdata => {
                         if !open_stack.is_empty() {
-                            let literal: str = std.text.from_utf8_lossy(token.content(buf))
-                            if !literal.is_empty() {
-                                let parent_idx: u64 = open_stack[open_stack.len() - 1u64]
-                                elements[parent_idx].children.push(.Text { value: literal })
+                            let raw_c: [u8] = token.content(buf)
+                            if raw_c.len > 0u64 {
+                                let literal: str = std.text.from_utf8_lossy(raw_c)
+                                if !literal.is_empty() {
+                                    let parent_idx: u64 = open_stack[open_stack.len() - 1u64]
+                                    elements[parent_idx].children.push(.Text { value: literal })
+                                }
                             }
                         }
                     },
@@ -235,6 +377,7 @@ pub fn parse_xml_doc(raw: [u8], initial_base: Option<str>) -> XmlDoc fails { Xml
     XmlDoc { elements, root_index }
 }
 
+@inline
 priv fn strip_utf8_bom(raw: [u8]) -> [u8] {
     if raw.len >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
         raw[3..raw.len]
@@ -243,20 +386,54 @@ priv fn strip_utf8_bom(raw: [u8]) -> [u8] {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring search in `hay` for lowercase `needle`.
+priv fn contains_ascii_ci(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len
+    if nlen == 0u64 { return true }
+    if hay.len < nlen { return false }
+    let first_lo: u8 = nb[0]
+    let first_hi: u8 = std.text.ascii_upper(first_lo)
+    let limit: u64 = hay.len - nlen + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let hit: u64 = if first_lo == first_hi {
+            std.bytes.find_byte(hay, i, limit, first_lo)
+        } else {
+            std.bytes.find_byte2(hay, i, limit, first_lo, first_hi)
+        }
+        if hit >= limit { return false }
+        if std.bytes.eq_ignore_ascii_case(hay, hit, hit + nlen, needle) {
+            return true
+        }
+        i = hit + 1u64
+    }
+    false
+}
+
 /// Detect `<?xml ... encoding="ISO-8859-1" / "windows-1252" ...?>` and transcode non-ASCII bytes
 /// into UTF-8 so `xml.Scanner` can scan legacy Latin-1/Windows-1252 RSS feeds. Returns empty `Vec`
-/// when input is already UTF-8 or pure ASCII.
+/// when input is already UTF-8 or pure ASCII (zero heap allocations on the common UTF-8 path).
 priv fn maybe_transcode_xml(raw: [u8]) -> Vec<u8> {
     let head_len: u64 = if raw.len < 256u64 { raw.len } else { 256u64 }
-    let head: str = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[0..head_len]))
-    let is_latin1: bool = head.contains("iso-8859-1") || head.contains("latin1") || head.contains("latin-1")
-    let is_cp1252: bool = head.contains("windows-1252") || head.contains("cp1252")
+    let head: [u8] = raw[0..head_len]
+    // Fast reject: only prolog declarations with `encoding` can request legacy charsets
+    let qm: u64 = std.bytes.find_byte(head, 0u64, head_len, '?')
+    if qm == head_len { return [] }
+    if !contains_ascii_ci(head, "encoding") { return [] }
+    let is_latin1: bool = contains_ascii_ci(head, "iso-8859-1")
+        || contains_ascii_ci(head, "latin1")
+        || contains_ascii_ci(head, "latin-1")
+    let is_cp1252: bool = contains_ascii_ci(head, "windows-1252")
+        || contains_ascii_ci(head, "cp1252")
     if !is_latin1 && !is_cp1252 {
         return []
     }
-    // Quick check: if already valid UTF-8, leave untouched
+    // Quick SIMD check: if pure ASCII or already valid UTF-8, leave untouched
+    let first_hi: u64 = std.bytes.find_non_ascii(raw, 0u64, raw.len)
+    if first_hi == raw.len { return [] }
     let already_utf8: bool = try {
-        std.bytes.validate_utf8(raw)?
+        std.bytes.validate_utf8(raw[first_hi..raw.len])?
         true
     } catch {
         std.Malformed { .. } => false,
@@ -265,55 +442,33 @@ priv fn maybe_transcode_xml(raw: [u8]) -> Vec<u8> {
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + raw.len / 4u64)
     let i: u64 = 0u64
-    while i < raw.len {
-        let b: u8 = raw[i]
-        if b < 0x80u8 {
-            out.push_byte(b)
-        } else {
-            let cp: u32 = if is_cp1252 && b >= 0x80u8 && b <= 0x9Fu8 {
-                cp1252_to_unicode(b)
-            } else {
-                b.to_u32()
-            }
-            let u8buf: [u8; 4] = [0u8; 4]
-            let n: u64 = std.bytes.encode_utf8_at(mut u8buf, 0u64, cp) ?? 0u64
-            out.push_bytes(u8buf[0..n])
+    let n: u64 = raw.len
+    while i < n {
+        let non_ascii: u64 = std.bytes.find_non_ascii(raw, i, n)
+        if non_ascii > i {
+            out.push_bytes(raw[i..non_ascii])
         }
-        i += 1u64
+        if non_ascii == n { break }
+        let b: u8 = raw[non_ascii]
+        let cp: u32 = if is_cp1252 && b >= 0x80u8 && b <= 0x9Fu8 {
+            CP1252_TABLE[(b - 0x80u8).to_u64()]
+        } else {
+            b.to_u32()
+        }
+        let u8buf: [u8; 4] = [0u8; 4]
+        let ulen: u64 = std.bytes.encode_utf8_at(mut u8buf, 0u64, cp) ?? 0u64
+        out.push_bytes(u8buf[0..ulen])
+        i = non_ascii + 1u64
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn cp1252_to_unicode(b: u8) -> u32 {
-    if b == 0x80u8 { 0x20ACu32 }
-    else if b == 0x82u8 { 0x201Au32 }
-    else if b == 0x83u8 { 0x0192u32 }
-    else if b == 0x84u8 { 0x201Eu32 }
-    else if b == 0x85u8 { 0x2026u32 }
-    else if b == 0x86u8 { 0x2020u32 }
-    else if b == 0x87u8 { 0x2021u32 }
-    else if b == 0x88u8 { 0x02C6u32 }
-    else if b == 0x89u8 { 0x2030u32 }
-    else if b == 0x8Au8 { 0x0160u32 }
-    else if b == 0x8Bu8 { 0x2039u32 }
-    else if b == 0x8Cu8 { 0x0152u32 }
-    else if b == 0x8Eu8 { 0x017Du32 }
-    else if b == 0x91u8 { 0x2018u32 }
-    else if b == 0x92u8 { 0x2019u32 }
-    else if b == 0x93u8 { 0x201Cu32 }
-    else if b == 0x94u8 { 0x201Du32 }
-    else if b == 0x95u8 { 0x2022u32 }
-    else if b == 0x96u8 { 0x2013u32 }
-    else if b == 0x97u8 { 0x2014u32 }
-    else if b == 0x98u8 { 0x02DCu32 }
-    else if b == 0x99u8 { 0x2122u32 }
-    else if b == 0x9Au8 { 0x0161u32 }
-    else if b == 0x9Bu8 { 0x203Au32 }
-    else if b == 0x9Cu8 { 0x0153u32 }
-    else if b == 0x9Eu8 { 0x017Eu32 }
-    else if b == 0x9Fu8 { 0x0178u32 }
-    else { b.to_u32() }
-}
+priv const CP1252_TABLE: [u32; 32] = [
+    0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+    0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+]
 
 priv fn push_xml_base(
     mut base_stack: Vec<BaseEntry>,
@@ -347,17 +502,19 @@ priv fn push_xml_base(
     }
 }
 
-priv fn resolve_ns(ns_stack: Vec<NsBinding>, prefix: str) -> str {
+priv fn resolve_ns_bytes(ns_stack: Vec<NsBinding>, prefix: [u8]) -> str {
     let i: u64 = ns_stack.len()
     while i > 0u64 {
         i -= 1u64
-        if ns_stack[i].prefix == prefix {
+        let pb: [u8] = ns_stack[i].prefix
+        if std.bytes.eq(pb, prefix) {
             return ns_stack[i].uri.clone()
         }
     }
     ""
 }
 
+@inline
 priv fn pop_scope(mut ns_stack: Vec<NsBinding>, mut base_stack: Vec<BaseEntry>, depth: u64) {
     while !ns_stack.is_empty() && ns_stack[ns_stack.len() - 1u64].depth >= depth {
         let _ = ns_stack.pop() catch { NotFound {} => break }
@@ -367,11 +524,13 @@ priv fn pop_scope(mut ns_stack: Vec<NsBinding>, mut base_stack: Vec<BaseEntry>, 
     }
 }
 
-priv fn find_open_ancestor(open_stack: Vec<u64>, elements: Vec<XmlElement>, close_local: str) -> Option<u64> {
+@cold
+priv fn find_open_ancestor_bytes(open_stack: Vec<u64>, elements: Vec<XmlElement>, close_local: [u8]) -> Option<u64> {
     let i: u64 = open_stack.len()
     while i > 0u64 {
         i -= 1u64
-        if elements[open_stack[i]].local == close_local {
+        let lb: [u8] = elements[open_stack[i]].local
+        if std.bytes.eq(lb, close_local) {
             return .Some(i)
         }
     }
@@ -380,25 +539,30 @@ priv fn find_open_ancestor(open_stack: Vec<u64>, elements: Vec<XmlElement>, clos
 
 /// Lookup an attribute by its local name on `elem`.
 pub fn XmlElement.attr(e: XmlElement, local: str) -> Option<view str> from { e } {
+    let lb: [u8] = local
     for a in e.attrs {
-        if a.local == local { return .Some(a.value) }
+        let ab: [u8] = a.local
+        if std.bytes.eq(ab, lb) { return .Some(a.value) }
     }
     .None
 }
 
 /// Lookup an attribute by its exact qualified name (e.g. `"xml:lang"`) on `elem`.
 pub fn XmlElement.attr_qualified(e: XmlElement, qual: str) -> Option<view str> from { e } {
+    let qb: [u8] = qual
     for a in e.attrs {
-        if a.qualified == qual { return .Some(a.value) }
+        let ab: [u8] = a.qualified
+        if std.bytes.eq(ab, qb) { return .Some(a.value) }
     }
     .None
 }
 
 /// Return all direct child element indices of element `idx`.
 pub fn XmlDoc.child_elements(doc: XmlDoc, idx: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    if idx >= doc.elements.len() { return out }
-    for ch in doc.elements[idx].children {
+    if idx >= doc.elements.len() { return [] }
+    let children: view Vec<XmlChild> = doc.elements[idx].children
+    let out: Vec<u64> = Vec.with_capacity<u64>(children.len())
+    for ch in children {
         if ch is .Elem { index } {
             out.push(index)
         }
@@ -410,22 +574,94 @@ pub fn XmlDoc.child_elements(doc: XmlDoc, idx: u64) -> Vec<u64> {
 /// back to XML tags). When `escape_text` is true, text nodes have `<`, `>`, `&` escaped.
 pub fn XmlDoc.inner_content(doc: XmlDoc, idx: u64, escape_text: bool) -> str {
     if idx >= doc.elements.len() { return "" }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let children: view Vec<XmlChild> = doc.elements[idx].children
+    let n: u64 = children.len()
+    if n == 0u64 { return "" }
+    if n == 1u64 && !escape_text {
+        if children[0] is .Text { value } {
+            return value.clone()
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
     append_children_xml(doc, idx, escape_text, mut out)
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Return inner content trimmed, or `.None` when empty/whitespace-only.
 pub fn XmlDoc.trimmed_text(doc: XmlDoc, idx: u64) -> Option<str> {
+    if idx >= doc.elements.len() { return .None }
+    let children: view Vec<XmlChild> = doc.elements[idx].children
+    let n: u64 = children.len()
+    if n == 0u64 { return .None }
+    if n == 1u64 {
+        if children[0] is .Text { value } {
+            let t: view str = value.trim_view()
+            return if t.is_empty() { .None } else { .Some(t.to_owned()) }
+        }
+    }
     let raw: str = doc.inner_content(idx, false)
     let t: view str = raw.trim_view()
-    if t.is_empty() { .None } else { .Some(t.to_owned()) }
+    if t.is_empty() {
+        .None
+    } else if t.len() == raw.len() {
+        .Some(move raw)
+    } else {
+        .Some(t.to_owned())
+    }
 }
 
 /// Return inner content preserving leading/trailing whitespace, or `.None` when completely empty.
 pub fn XmlDoc.raw_text(doc: XmlDoc, idx: u64) -> Option<str> {
+    if idx >= doc.elements.len() { return .None }
+    let children: view Vec<XmlChild> = doc.elements[idx].children
+    let n: u64 = children.len()
+    if n == 0u64 { return .None }
+    if n == 1u64 {
+        if children[0] is .Text { value } {
+            return if value.is_empty() { .None } else { .Some(value.clone()) }
+        }
+    }
     let raw: str = doc.inner_content(idx, false)
-    if raw.is_empty() { .None } else { .Some(raw) }
+    if raw.is_empty() { .None } else { .Some(move raw) }
+}
+
+/// Destructively take trimmed inner text from element `idx`, moving the owned `str` out without
+/// copying when the element has a single already-trimmed text child (common feed/sitemap case).
+pub fn XmlDoc.take_trimmed_text(mut doc: XmlDoc, idx: u64) -> Option<str> {
+    if idx >= doc.elements.len() { return .None }
+    let n: u64 = doc.elements[idx].children.len()
+    if n == 0u64 { return .None }
+    if n == 1u64 {
+        let is_text: bool = doc.elements[idx].children[0] is .Text { .. }
+        if is_text {
+            let ch: XmlChild = doc.elements[idx].children.pop() catch { NotFound {} => return .None }
+            if ch is .Text { value } {
+                let t: view str = value.trim_view()
+                if t.is_empty() { return .None }
+                if t.len() == value.len() { return .Some(move value) }
+                return .Some(t.to_owned())
+            }
+        }
+    }
+    doc.trimmed_text(idx)
+}
+
+/// Destructively take raw inner text from element `idx`, moving the owned `str` out without
+/// copying when the element has a single text/CDATA child.
+pub fn XmlDoc.take_raw_text(mut doc: XmlDoc, idx: u64) -> Option<str> {
+    if idx >= doc.elements.len() { return .None }
+    let n: u64 = doc.elements[idx].children.len()
+    if n == 0u64 { return .None }
+    if n == 1u64 {
+        let is_text: bool = doc.elements[idx].children[0] is .Text { .. }
+        if is_text {
+            let ch: XmlChild = doc.elements[idx].children.pop() catch { NotFound {} => return .None }
+            if ch is .Text { value } {
+                return if value.is_empty() { .None } else { .Some(move value) }
+            }
+        }
+    }
+    doc.raw_text(idx)
 }
 
 priv fn append_children_xml(doc: XmlDoc, idx: u64, escape_text: bool, mut out: std.bytes.Bytes) {

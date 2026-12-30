@@ -48,17 +48,27 @@ pub fn ChangeFreq.as_str(cf: ChangeFreq) -> str {
     }
 }
 
-/// Parse a `<changefreq>` string (ASCII case-insensitive).
+/// Parse a `<changefreq>` string (ASCII case-insensitive, zero heap allocations).
 pub fn ChangeFreq.parse(s: str) -> Option<ChangeFreq> {
-    let low: str = std.text.ascii_lower_str(s.trim())
-    if low == "always" { .Some(.Always) }
-    else if low == "hourly" { .Some(.Hourly) }
-    else if low == "daily" { .Some(.Daily) }
-    else if low == "weekly" { .Some(.Weekly) }
-    else if low == "monthly" { .Some(.Monthly) }
-    else if low == "yearly" { .Some(.Yearly) }
-    else if low == "never" { .Some(.Never) }
-    else { .None }
+    let b: [u8] = s.trim_view()
+    match b.len {
+        5u64 => {
+            if std.bytes.eq_ignore_ascii_case(b, 0u64, 5u64, "daily") { .Some(.Daily) }
+            else if std.bytes.eq_ignore_ascii_case(b, 0u64, 5u64, "never") { .Some(.Never) }
+            else { .None }
+        },
+        6u64 => {
+            match std.text.ascii_lower(b[0]) {
+                'a' => if std.bytes.eq_ignore_ascii_case(b, 0u64, 6u64, "always") { .Some(.Always) } else { .None },
+                'h' => if std.bytes.eq_ignore_ascii_case(b, 0u64, 6u64, "hourly") { .Some(.Hourly) } else { .None },
+                'w' => if std.bytes.eq_ignore_ascii_case(b, 0u64, 6u64, "weekly") { .Some(.Weekly) } else { .None },
+                'y' => if std.bytes.eq_ignore_ascii_case(b, 0u64, 6u64, "yearly") { .Some(.Yearly) } else { .None },
+                _ => .None,
+            }
+        },
+        7u64 => if std.bytes.eq_ignore_ascii_case(b, 0u64, 7u64, "monthly") { .Some(.Monthly) } else { .None },
+        _ => .None,
+    }
 }
 
 /// One `<image:image>` entry from the Google Image Sitemap extension.
@@ -175,19 +185,24 @@ pub fn parse(input: str) -> Sitemap fails { SitemapError } {
 
 /// Parse raw Sitemap XML bytes, auto-detecting `<urlset>` vs `<sitemapindex>`.
 pub fn parse_bytes(input: [u8]) -> Sitemap fails { SitemapError } {
-    let doc: web_feeds.XmlDoc = web_feeds.parse_xml_doc(input, .None) catch {
+    let doc: web_feeds.XmlDoc = web_feeds.parse_xml_doc_compact(input, .None) catch {
         e => fail SitemapError.Xml { at: 0u64, message: "$e" },
     }
     let .Some(root_idx) = doc.root_index else {
         fail SitemapError.EmptyDocument
     }
-    let root_local: str = doc.elements[root_idx].local.clone()
-    if root_local == "urlset" {
-        .UrlSet { set: parse_urlset_node(doc, root_idx)? }
-    } else if root_local == "sitemapindex" {
-        .Index { index: parse_index_node(doc, root_idx)? }
+    let root_kind: u8 = {
+        let lb: [u8] = doc.elements[root_idx].local
+        if lb.len == 6u64 && std.bytes.eq(lb, "urlset") { 1u8 }
+        else if lb.len == 12u64 && std.bytes.eq(lb, "sitemapindex") { 2u8 }
+        else { 0u8 }
+    }
+    if root_kind == 1u8 {
+        .UrlSet { set: parse_urlset_node(mut doc, root_idx)? }
+    } else if root_kind == 2u8 {
+        .Index { index: parse_index_node(mut doc, root_idx)? }
     } else {
-        fail SitemapError.InvalidRoot { tag: root_local }
+        fail SitemapError.InvalidRoot { tag: doc.elements[root_idx].local.clone() }
     }
 }
 
@@ -207,34 +222,57 @@ pub fn parse_index(input: str) -> SitemapIndex fails { SitemapError } {
     }
 }
 
+@inline
 priv fn is_sitemap_ns(ns: str) -> bool {
-    ns.is_empty() || ns == NS_SITEMAP_09 || ns == NS_SITEMAP_084
+    let nb: [u8] = ns
+    nb.len == 0u64 || std.bytes.eq(nb, NS_SITEMAP_09) || std.bytes.eq(nb, NS_SITEMAP_084)
 }
 
-priv fn is_image_elem(ns: str, prefix: str) -> bool {
-    ns == NS_IMAGE_11 || ns == NS_IMAGE_10 || std.text.eq_ignore_ascii_case(prefix, "image")
+@inline
+priv fn is_image_elem(el: web_feeds.XmlElement) -> bool {
+    let nb: [u8] = el.namespace_uri
+    if std.bytes.eq(nb, NS_IMAGE_11) || std.bytes.eq(nb, NS_IMAGE_10) { return true }
+    let pb: [u8] = el.prefix
+    pb.len == 5u64 && std.bytes.eq_ignore_ascii_case(pb, 0u64, 5u64, "image")
 }
 
-priv fn is_news_elem(ns: str, prefix: str) -> bool {
-    ns == NS_NEWS_09 || std.text.eq_ignore_ascii_case(prefix, "news")
+@inline
+priv fn is_news_elem(el: web_feeds.XmlElement) -> bool {
+    let nb: [u8] = el.namespace_uri
+    if std.bytes.eq(nb, NS_NEWS_09) { return true }
+    let pb: [u8] = el.prefix
+    pb.len == 4u64 && std.bytes.eq_ignore_ascii_case(pb, 0u64, 4u64, "news")
 }
 
-priv fn is_xhtml_elem(ns: str, prefix: str) -> bool {
-    ns == NS_XHTML || std.text.eq_ignore_ascii_case(prefix, "xhtml")
+@inline
+priv fn is_xhtml_elem(el: web_feeds.XmlElement) -> bool {
+    let nb: [u8] = el.namespace_uri
+    if std.bytes.eq(nb, NS_XHTML) { return true }
+    let pb: [u8] = el.prefix
+    pb.len == 5u64 && std.bytes.eq_ignore_ascii_case(pb, 0u64, 5u64, "xhtml")
 }
 
-priv fn parse_urlset_node(doc: web_feeds.XmlDoc, root_idx: u64) -> UrlSet fails { SitemapError } {
-    let urls: Vec<UrlEntry> = []
-    for child_idx in doc.child_elements(root_idx) {
-        let el: view web_feeds.XmlElement = doc.elements[child_idx]
-        if el.local == "url" && is_sitemap_ns(el.namespace_uri) {
-            urls.push(parse_url_entry(doc, child_idx)?)
+priv fn parse_urlset_node(mut doc: web_feeds.XmlDoc, root_idx: u64) -> UrlSet fails { SitemapError } {
+    let nc: u64 = doc.elements[root_idx].children.len()
+    let urls: Vec<UrlEntry> = Vec.with_capacity<UrlEntry>(nc / 2u64 + 1u64)
+    let ci: u64 = 0u64
+    while ci < nc {
+        if doc.elements[root_idx].children[ci] is .Elem { index: child_idx } {
+            let is_url: bool = {
+                let el: view web_feeds.XmlElement = doc.elements[child_idx]
+                let lb: [u8] = el.local
+                lb.len == 3u64 && std.bytes.eq(lb, "url") && is_sitemap_ns(el.namespace_uri)
+            }
+            if is_url {
+                urls.push(parse_url_entry(mut doc, child_idx)?)
+            }
         }
+        ci += 1u64
     }
     UrlSet { urls }
 }
 
-priv fn parse_url_entry(doc: web_feeds.XmlDoc, idx: u64) -> UrlEntry fails { SitemapError } {
+priv fn parse_url_entry(mut doc: web_feeds.XmlDoc, idx: u64) -> UrlEntry fails { SitemapError } {
     let loc: Option<str> = .None
     let lastmod: Option<str> = .None
     let lastmod_datetime: Option<web_feeds.DateTime> = .None
@@ -244,50 +282,74 @@ priv fn parse_url_entry(doc: web_feeds.XmlDoc, idx: u64) -> UrlEntry fails { Sit
     let news: Option<NewsEntry> = .None
     let alternates: Vec<AlternateLink> = []
 
-    for cidx in doc.child_elements(idx) {
-        let ns: str = doc.elements[cidx].namespace_uri.clone()
-        let pref: str = doc.elements[cidx].prefix.clone()
-        let local: str = doc.elements[cidx].local.clone()
-
-        if is_image_elem(ns, pref) && local == "image" {
-            if parse_image_entry(doc, cidx) is .Some(img) {
-                images.push(img)
-            }
-        } else if is_news_elem(ns, pref) && local == "news" {
-            if parse_news_entry(doc, cidx) is .Some(ne) {
-                news = .Some(ne)
-            }
-        } else if is_xhtml_elem(ns, pref) && local == "link" {
-            if parse_xhtml_link(doc.elements[cidx]) is .Some(alt) {
-                alternates.push(alt)
-            }
-        } else if is_sitemap_ns(ns) {
-            if local == "loc" {
-                loc = doc.trimmed_text(cidx)
-            } else if local == "lastmod" {
-                if doc.trimmed_text(cidx) is .Some(lm) {
-                    lastmod_datetime = web_feeds.parse_w3c_datetime(lm)
-                    lastmod = .Some(lm)
-                }
-            } else if local == "changefreq" {
-                if doc.trimmed_text(cidx) is .Some(raw_cf) {
-                    let .Some(cf) = ChangeFreq.parse(raw_cf) else {
-                        fail SitemapError.InvalidChangeFreq { value: raw_cf }
+    let nc: u64 = doc.elements[idx].children.len()
+    let ci: u64 = 0u64
+    while ci < nc {
+        if doc.elements[idx].children[ci] is .Elem { index: cidx } {
+            // Classify child tag without cloning `namespace_uri`, `prefix`, or `local`
+            let kind: u8 = {
+                let el: view web_feeds.XmlElement = doc.elements[cidx]
+                let lb: [u8] = el.local
+                if is_sitemap_ns(el.namespace_uri) && el.prefix.is_empty() {
+                    match lb.len {
+                        3u64 => if std.bytes.eq(lb, "loc") { 1u8 } else { 0u8 },
+                        7u64 => if std.bytes.eq(lb, "lastmod") { 2u8 } else { 0u8 },
+                        8u64 => if std.bytes.eq(lb, "priority") { 4u8 } else { 0u8 },
+                        10u64 => if std.bytes.eq(lb, "changefreq") { 3u8 } else { 0u8 },
+                        _ => 0u8,
                     }
-                    changefreq = .Some(cf)
-                }
-            } else if local == "priority" {
-                if doc.trimmed_text(cidx) is .Some(raw_p) {
-                    let p: f64 = std.num.parse_f64(raw_p) catch {
-                        std.Malformed { .. } => fail SitemapError.InvalidPriority { value: raw_p },
+                } else if is_image_elem(el) && lb.len == 5u64 && std.bytes.eq(lb, "image") {
+                    5u8
+                } else if is_news_elem(el) && lb.len == 4u64 && std.bytes.eq(lb, "news") {
+                    6u8
+                } else if is_xhtml_elem(el) && lb.len == 4u64 && std.bytes.eq(lb, "link") {
+                    7u8
+                } else if is_sitemap_ns(el.namespace_uri) {
+                    match lb.len {
+                        3u64 => if std.bytes.eq(lb, "loc") { 1u8 } else { 0u8 },
+                        7u64 => if std.bytes.eq(lb, "lastmod") { 2u8 } else { 0u8 },
+                        8u64 => if std.bytes.eq(lb, "priority") { 4u8 } else { 0u8 },
+                        10u64 => if std.bytes.eq(lb, "changefreq") { 3u8 } else { 0u8 },
+                        _ => 0u8,
                     }
-                    if !std.f64.is_finite(p) || p < 0.0 || p > 1.0 {
-                        fail SitemapError.InvalidPriority { value: raw_p }
-                    }
-                    priority = .Some(p)
+                } else {
+                    0u8
                 }
+            }
+            match kind {
+                1u8 => loc = doc.take_trimmed_text(cidx),
+                2u8 => {
+                    if doc.take_trimmed_text(cidx) is .Some(lm) {
+                        lastmod_datetime = web_feeds.parse_w3c_datetime(lm)
+                        lastmod = .Some(move lm)
+                    }
+                },
+                3u8 => {
+                    if doc.take_trimmed_text(cidx) is .Some(raw_cf) {
+                        let .Some(cf) = ChangeFreq.parse(raw_cf) else {
+                            fail SitemapError.InvalidChangeFreq { value: raw_cf }
+                        }
+                        changefreq = .Some(cf)
+                    }
+                },
+                4u8 => {
+                    if doc.take_trimmed_text(cidx) is .Some(raw_p) {
+                        let p: f64 = std.num.parse_f64(raw_p) catch {
+                            std.Malformed { .. } => fail SitemapError.InvalidPriority { value: raw_p },
+                        }
+                        if !std.f64.is_finite(p) || p < 0.0 || p > 1.0 {
+                            fail SitemapError.InvalidPriority { value: raw_p }
+                        }
+                        priority = .Some(p)
+                    }
+                },
+                5u8 => if parse_image_entry(mut doc, cidx) is .Some(img) { images.push(move img) },
+                6u8 => if parse_news_entry(mut doc, cidx) is .Some(ne) { news = .Some(move ne) },
+                7u8 => if parse_xhtml_link(doc.elements[cidx]) is .Some(alt) { alternates.push(move alt) },
+                _ => {},
             }
         }
+        ci += 1u64
     }
 
     let .Some(loc_str) = loc else {
@@ -306,27 +368,37 @@ priv fn parse_url_entry(doc: web_feeds.XmlDoc, idx: u64) -> UrlEntry fails { Sit
     }
 }
 
-priv fn parse_image_entry(doc: web_feeds.XmlDoc, idx: u64) -> Option<ImageEntry> {
+priv fn parse_image_entry(mut doc: web_feeds.XmlDoc, idx: u64) -> Option<ImageEntry> {
     let loc: Option<str> = .None
     let caption: Option<str> = .None
     let geo_location: Option<str> = .None
     let title: Option<str> = .None
     let license: Option<str> = .None
 
-    for cidx in doc.child_elements(idx) {
-        let local: str = doc.elements[cidx].local.clone()
-        if local == "loc" { loc = doc.trimmed_text(cidx) }
-        else if local == "caption" { caption = doc.trimmed_text(cidx) }
-        else if local == "geo_location" { geo_location = doc.trimmed_text(cidx) }
-        else if local == "title" { title = doc.trimmed_text(cidx) }
-        else if local == "license" { license = doc.trimmed_text(cidx) }
+    let nc: u64 = doc.elements[idx].children.len()
+    let ci: u64 = 0u64
+    while ci < nc {
+        if doc.elements[idx].children[ci] is .Elem { index: cidx } {
+            let lb: [u8] = doc.elements[cidx].local
+            match lb.len {
+                3u64 => if std.bytes.eq(lb, "loc") { loc = doc.take_trimmed_text(cidx) },
+                5u64 => if std.bytes.eq(lb, "title") { title = doc.take_trimmed_text(cidx) },
+                7u64 => {
+                    if lb[0] == 'c' && std.bytes.eq(lb, "caption") { caption = doc.take_trimmed_text(cidx) }
+                    else if lb[0] == 'l' && std.bytes.eq(lb, "license") { license = doc.take_trimmed_text(cidx) }
+                },
+                12u64 => if std.bytes.eq(lb, "geo_location") { geo_location = doc.take_trimmed_text(cidx) },
+                _ => {},
+            }
+        }
+        ci += 1u64
     }
 
     let .Some(loc_str) = loc else { return .None }
     .Some(ImageEntry { loc: loc_str, caption, geo_location, title, license })
 }
 
-priv fn parse_news_entry(doc: web_feeds.XmlDoc, idx: u64) -> Option<NewsEntry> {
+priv fn parse_news_entry(mut doc: web_feeds.XmlDoc, idx: u64) -> Option<NewsEntry> {
     let pub_name: str = ""
     let pub_lang: str = ""
     let pub_date: Option<str> = .None
@@ -336,37 +408,52 @@ priv fn parse_news_entry(doc: web_feeds.XmlDoc, idx: u64) -> Option<NewsEntry> {
     let genres: Vec<str> = []
     let stock_tickers: Vec<str> = []
 
-    for cidx in doc.child_elements(idx) {
-        let local: str = doc.elements[cidx].local.clone()
-        if local == "publication" {
-            for pidx in doc.child_elements(cidx) {
-                let plocal: str = doc.elements[pidx].local.clone()
-                if plocal == "name" {
-                    if doc.trimmed_text(pidx) is .Some(v) { pub_name = v }
-                } else if plocal == "language" {
-                    if doc.trimmed_text(pidx) is .Some(v) { pub_lang = v }
+    let nc: u64 = doc.elements[idx].children.len()
+    let ci: u64 = 0u64
+    while ci < nc {
+        if doc.elements[idx].children[ci] is .Elem { index: cidx } {
+            let tag: u8 = {
+                let lb: [u8] = doc.elements[cidx].local
+                match lb.len {
+                    5u64 => if std.bytes.eq(lb, "title") { 3u8 } else { 0u8 },
+                    6u64 => if std.bytes.eq(lb, "genres") { 5u8 } else { 0u8 },
+                    8u64 => if std.bytes.eq(lb, "keywords") { 4u8 } else { 0u8 },
+                    11u64 => if std.bytes.eq(lb, "publication") { 1u8 } else { 0u8 },
+                    13u64 => if std.bytes.eq(lb, "stock_tickers") { 6u8 } else { 0u8 },
+                    16u64 => if std.bytes.eq(lb, "publication_date") { 2u8 } else { 0u8 },
+                    _ => 0u8,
                 }
             }
-        } else if local == "publication_date" {
-            if doc.trimmed_text(cidx) is .Some(d) {
-                pub_dt = web_feeds.parse_w3c_datetime(d)
-                pub_date = .Some(d)
-            }
-        } else if local == "title" {
-            if doc.trimmed_text(cidx) is .Some(t) { title = t }
-        } else if local == "keywords" {
-            if doc.trimmed_text(cidx) is .Some(raw) {
-                keywords = split_csv_trimmed(raw)
-            }
-        } else if local == "genres" {
-            if doc.trimmed_text(cidx) is .Some(raw) {
-                genres = split_csv_trimmed(raw)
-            }
-        } else if local == "stock_tickers" {
-            if doc.trimmed_text(cidx) is .Some(raw) {
-                stock_tickers = split_csv_trimmed(raw)
+            match tag {
+                1u8 => {
+                    let pnc: u64 = doc.elements[cidx].children.len()
+                    let pi: u64 = 0u64
+                    while pi < pnc {
+                        if doc.elements[cidx].children[pi] is .Elem { index: pidx } {
+                            let plb: [u8] = doc.elements[pidx].local
+                            if plb.len == 4u64 && std.bytes.eq(plb, "name") {
+                                if doc.take_trimmed_text(pidx) is .Some(v) { pub_name = v }
+                            } else if plb.len == 8u64 && std.bytes.eq(plb, "language") {
+                                if doc.take_trimmed_text(pidx) is .Some(v) { pub_lang = v }
+                            }
+                        }
+                        pi += 1u64
+                    }
+                },
+                2u8 => {
+                    if doc.take_trimmed_text(cidx) is .Some(d) {
+                        pub_dt = web_feeds.parse_w3c_datetime(d)
+                        pub_date = .Some(move d)
+                    }
+                },
+                3u8 => if doc.take_trimmed_text(cidx) is .Some(t) { title = t },
+                4u8 => if doc.take_trimmed_text(cidx) is .Some(raw) { keywords = split_csv_trimmed(raw) },
+                5u8 => if doc.take_trimmed_text(cidx) is .Some(raw) { genres = split_csv_trimmed(raw) },
+                6u8 => if doc.take_trimmed_text(cidx) is .Some(raw) { stock_tickers = split_csv_trimmed(raw) },
+                _ => {},
             }
         }
+        ci += 1u64
     }
 
     if title.is_empty() && pub_name.is_empty() { return .None }
@@ -387,9 +474,10 @@ priv fn parse_xhtml_link(el: web_feeds.XmlElement) -> Option<AlternateLink> {
     let rel: str = "alternate"
 
     for a in el.attrs {
-        if a.local == "href" { href = .Some(a.value.clone()) }
-        else if a.local == "hreflang" { hreflang = .Some(a.value.clone()) }
-        else if a.local == "rel" { rel = a.value.clone() }
+        let ab: [u8] = a.local
+        if ab.len == 4u64 && std.bytes.eq(ab, "href") { href = .Some(a.value.clone()) }
+        else if ab.len == 8u64 && std.bytes.eq(ab, "hreflang") { hreflang = .Some(a.value.clone()) }
+        else if ab.len == 3u64 && std.bytes.eq(ab, "rel") { rel = a.value.clone() }
     }
 
     let .Some(h) = href else { return .None }
@@ -397,43 +485,71 @@ priv fn parse_xhtml_link(el: web_feeds.XmlElement) -> Option<AlternateLink> {
     .Some(AlternateLink { rel, hreflang: hl, href: h })
 }
 
-priv fn parse_index_node(doc: web_feeds.XmlDoc, root_idx: u64) -> SitemapIndex fails { SitemapError } {
-    let sitemaps: Vec<SitemapEntry> = []
-    for child_idx in doc.child_elements(root_idx) {
-        let el: view web_feeds.XmlElement = doc.elements[child_idx]
-        if el.local == "sitemap" && is_sitemap_ns(el.namespace_uri) {
-            let loc: Option<str> = .None
-            let lastmod: Option<str> = .None
-            let lastmod_datetime: Option<web_feeds.DateTime> = .None
-            for cidx in doc.child_elements(child_idx) {
-                let cel: view web_feeds.XmlElement = doc.elements[cidx]
-                if is_sitemap_ns(cel.namespace_uri) {
-                    if cel.local == "loc" {
-                        loc = doc.trimmed_text(cidx)
-                    } else if cel.local == "lastmod" {
-                        if doc.trimmed_text(cidx) is .Some(lm) {
-                            lastmod_datetime = web_feeds.parse_w3c_datetime(lm)
-                            lastmod = .Some(lm)
+priv fn parse_index_node(mut doc: web_feeds.XmlDoc, root_idx: u64) -> SitemapIndex fails { SitemapError } {
+    let nc: u64 = doc.elements[root_idx].children.len()
+    let sitemaps: Vec<SitemapEntry> = Vec.with_capacity<SitemapEntry>(nc / 2u64 + 1u64)
+    let ci: u64 = 0u64
+    while ci < nc {
+        if doc.elements[root_idx].children[ci] is .Elem { index: child_idx } {
+            let is_sm: bool = {
+                let el: view web_feeds.XmlElement = doc.elements[child_idx]
+                let lb: [u8] = el.local
+                lb.len == 7u64 && std.bytes.eq(lb, "sitemap") && is_sitemap_ns(el.namespace_uri)
+            }
+            if is_sm {
+                let loc: Option<str> = .None
+                let lastmod: Option<str> = .None
+                let lastmod_datetime: Option<web_feeds.DateTime> = .None
+                let snc: u64 = doc.elements[child_idx].children.len()
+                let sci: u64 = 0u64
+                while sci < snc {
+                    if doc.elements[child_idx].children[sci] is .Elem { index: cidx } {
+                        let c_kind: u8 = {
+                            let cel: view web_feeds.XmlElement = doc.elements[cidx]
+                            if is_sitemap_ns(cel.namespace_uri) {
+                                let lb: [u8] = cel.local
+                                if lb.len == 3u64 && std.bytes.eq(lb, "loc") { 1u8 }
+                                else if lb.len == 7u64 && std.bytes.eq(lb, "lastmod") { 2u8 }
+                                else { 0u8 }
+                            } else { 0u8 }
+                        }
+                        if c_kind == 1u8 {
+                            loc = doc.take_trimmed_text(cidx)
+                        } else if c_kind == 2u8 {
+                            if doc.take_trimmed_text(cidx) is .Some(lm) {
+                                lastmod_datetime = web_feeds.parse_w3c_datetime(lm)
+                                lastmod = .Some(move lm)
+                            }
                         }
                     }
+                    sci += 1u64
                 }
+                let .Some(loc_str) = loc else {
+                    fail SitemapError.MissingField { element: "sitemap", field: "loc" }
+                }
+                sitemaps.push(SitemapEntry { loc: loc_str, lastmod, lastmod_datetime })
             }
-            let .Some(loc_str) = loc else {
-                fail SitemapError.MissingField { element: "sitemap", field: "loc" }
-            }
-            sitemaps.push(SitemapEntry { loc: loc_str, lastmod, lastmod_datetime })
         }
+        ci += 1u64
     }
     SitemapIndex { sitemaps }
 }
 
 priv fn split_csv_trimmed(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let n: u64 = bs.len
     let out: Vec<str> = []
-    for part in s.split(",") {
-        let t: view str = part.trim_view()
-        if !t.is_empty() {
-            out.push(t.to_owned())
+    let i: u64 = 0u64
+    while i < n {
+        let comma: u64 = std.bytes.find_byte(bs, i, n, ',')
+        let lo: u64 = i
+        let hi: u64 = comma
+        while lo < hi && std.text.is_ascii_space(bs[lo]) { lo += 1u64 }
+        while hi > lo && std.text.is_ascii_space(bs[hi - 1u64]) { hi -= 1u64 }
+        if hi > lo {
+            out.push(std.text.from_utf8_lossy(bs[lo..hi]))
         }
+        i = if comma < n { comma + 1u64 } else { n }
     }
     out
 }
@@ -458,7 +574,7 @@ pub fn urlset_to_xml(set: UrlSet) -> str {
         if !u.alternates.is_empty() { use_xhtml = true }
     }
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(set.urls.len() * 128u64 + 256u64)
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push_str("<urlset xmlns=\"")
     out.push_str(NS_SITEMAP_09)
@@ -544,7 +660,7 @@ pub fn urlset_to_xml(set: UrlSet) -> str {
 
 /// Serialize a `SitemapIndex` to valid UTF-8 Sitemap Index XML.
 pub fn index_to_xml(index: SitemapIndex) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(index.sitemaps.len() * 96u64 + 192u64)
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
     out.push_str("<sitemapindex xmlns=\"")
     out.push_str(NS_SITEMAP_09)

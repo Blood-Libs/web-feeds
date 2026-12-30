@@ -520,3 +520,142 @@ test "feed_xml_base_nested_resolution_and_length_limit" {
         _ => false,
     }
 }
+
+// -----------------------------------------------------------------------------
+// v0.2.0 optimization regression tests
+// -----------------------------------------------------------------------------
+
+test "perf_opt_date_zero_alloc_edge_cases" {
+    // Leap-year calendar bounds (400-yr, 100-yr, 4-yr) + UTC fast path vs offset rollover
+    assert web_feeds.parse_timestamp("2024-02-29T00:00:00Z")
+        == .Some(web_feeds.DateTime.utc(2024, 2, 29, 0, 0, 0))
+    assert web_feeds.parse_timestamp("2000-02-29T12:30:45Z")
+        == .Some(web_feeds.DateTime.utc(2000, 2, 29, 12, 30, 45))
+    assert web_feeds.parse_timestamp("1900-02-29T00:00:00Z") is .None
+    assert web_feeds.parse_timestamp("2024-02-29T23:30:00-02:00")
+        == .Some(web_feeds.DateTime.utc(2024, 3, 1, 1, 30, 0))
+    // Mixed-case named timezones across 1/2/3/4-char abbreviations
+    assert web_feeds.parse_timestamp("Mon, 15 Jun 2026 10:00:00 gMt")
+        == .Some(web_feeds.DateTime.utc(2026, 6, 15, 10, 0, 0))
+    assert web_feeds.parse_timestamp("Mon, 15 Jun 2026 10:00:00 uT")
+        == .Some(web_feeds.DateTime.utc(2026, 6, 15, 10, 0, 0))
+    assert web_feeds.parse_timestamp("Mon, 15 Jun 2026 10:00:00 cEsT")
+        == .Some(web_feeds.DateTime.utc(2026, 6, 15, 8, 0, 0))
+    assert web_feeds.parse_timestamp("Mon, 15 Jun 2026 10:00:00 aEdT")
+        == .Some(web_feeds.DateTime.utc(2026, 6, 14, 23, 0, 0))
+    assert web_feeds.parse_timestamp("Mon, 15 Jun 2026 10:00:00 iSt")
+        == .Some(web_feeds.DateTime.utc(2026, 6, 15, 4, 30, 0))
+    assert web_feeds.parse_timestamp("Mon, 15 Jun 2026 10:00:00 aKsT")
+        == .Some(web_feeds.DateTime.utc(2026, 6, 15, 19, 0, 0))
+    // Trailing parenthesized comment and full month/weekday names
+    assert web_feeds.parse_timestamp("THURSDAY, 05 FEBRUARY 2026 09:08:07 GMT (UTC)")
+        == .Some(web_feeds.DateTime.utc(2026, 2, 5, 9, 8, 7))
+    assert web_feeds.parse_timestamp("12 December 2026 23:59:59 +0000")
+        == .Some(web_feeds.DateTime.utc(2026, 12, 12, 23, 59, 59))
+    assert web_feeds.parse_w3c_datetime("2026")
+        == .Some(web_feeds.DateTime.utc(2026, 1, 1, 0, 0, 0))
+    assert web_feeds.parse_w3c_datetime("2026-07")
+        == .Some(web_feeds.DateTime.utc(2026, 7, 1, 0, 0, 0))
+}
+
+test "perf_opt_resolve_uri_canonical_fast_path_parity" {
+    // Fast-path canonical URLs and fallback normalization cases must match WHATWG std.url.parse
+    let cases: Vec<str> = [
+        "https://example.org/posts/2026/item-1?ref=rss&page=2#top",
+        "http://sub.example.org/a/b/c",
+        "https://example.org",
+        "https://EXAMPLE.ORG/Case/Path",
+        "https://example.org:443/default-port",
+        "http://example.org:80/default-port",
+        "https://example.org/a/../b/./c",
+        "http://127.0.0.1/local",
+        "http://127.1/short-ip",
+        "https://example.org/p?q='quote'",
+        "https://example.org/%2e/dot",
+    ]
+    for raw in cases {
+        let u: std.url.Url = std.url.parse(raw)?
+        assert resolve_uri(raw, .None) == u.text
+    }
+    // Relative URI still resolves against base
+    assert resolve_uri("post/42.html", .Some("https://example.org/blog/"))
+        == "https://example.org/blog/post/42.html"
+}
+
+test "perf_opt_json_feed_pull_key_order_and_edge_cases" {
+    // Reversed key order (`items` first, `version` last; `content_text` before `content_html`;
+    // `authors` before `author`; escaped key `ti\u0074le`; wrong-typed fields skipped cleanly)
+    let reversed: str = "{\n  \"items\": [\n    {\n      \"attachments\": [{\"size_in_bytes\": 99, \"title\": \"Clip\", \"mime_type\": \"audio/ogg\", \"url\": \"https://example.org/clip.ogg\"}],\n      \"content_text\": \"Plain fallback\",\n      \"content_html\": \"  <p>Rich HTML</p>  \",\n      \"authors\": [{\"name\": \"Bob\"}, {\"name\": \"Alice\"}],\n      \"author\": {\"name\": \"Alice\", \"url\": \"https://example.org/alice\"},\n      \"external_url\": \"https://ext.example.org/1\",\n      \"url\": \"https://example.org/1\",\n      \"tags\": [123, \"zig\", \"blood\"],\n      \"id\": 42,\n      \"ti\\u0074le\": \"Escaped Title\"\n    }\n  ],\n  \"feed_url\": \"https://example.org/feed.json\",\n  \"home_page_url\": \"https://example.org/\",\n  \"title\": \"Reversed Feed\",\n  \"version\": \"https://jsonfeed.org/version/1.1\"\n}"
+    let feed: Feed = parse(reversed)?
+    assert feed.feed_type == .Json
+    assert feed.title == .Some(Text.plain("Reversed Feed"))
+    // `home_page_url` still precedes `feed_url`
+    assert feed.links.len() == 2
+    assert feed.links[0].href == "https://example.org/"
+    assert feed.links[1].href == "https://example.org/feed.json"
+
+    assert feed.entries.len() == 1
+    let e: view Entry = feed.entries[0]
+    assert e.id == "42"
+    assert e.title == .Some(Text.plain("Escaped Title"))
+    // Links ordered: `url`, `external_url`, `attachments`
+    assert e.links.len() == 3
+    assert e.links[0].href == "https://example.org/1"
+    assert e.links[1].href == "https://ext.example.org/1"
+    assert e.links[2].href == "https://example.org/clip.ogg"
+    assert e.links[2].length == .Some(99u64)
+    // `content_html` wins for `content`, `content_text` becomes `summary`, untrimmed length preserved
+    let .Some(c) = e.content else { assert false; return }
+    assert c.content_type == "text/html"
+    assert c.body == .Some("<p>Rich HTML</p>")
+    assert c.length == .Some(20u64)
+    assert e.summary == .Some(Text.plain("Plain fallback"))
+    // `author` precedes `authors` and deduplicates "Alice"
+    assert e.authors.len() == 2
+    assert e.authors[0].name == .Some("Alice")
+    assert e.authors[0].uri == .Some("https://example.org/alice")
+    assert e.authors[1].name == .Some("Bob")
+    // Non-string tag ignored
+    assert e.categories.len() == 2 && e.categories[0].term == "zig"
+
+    // Trailing garbage rejected
+    let r_trail: Result<Feed, FeedError> = try parse("{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":\"Ok\"} trailing")
+    assert match r_trail {
+        .Err(.Json { .. }) => true,
+        _ => false,
+    }
+    // Missing title rejected
+    let r_notitle: Result<Feed, FeedError> = try parse("{\"version\":\"https://jsonfeed.org/version/1.1\",\"items\":[]}")
+    assert match r_notitle {
+        .Err(.Json { .. }) => true,
+        _ => false,
+    }
+}
+
+test "perf_opt_xml_dom_compact_preserves_inline_ws_and_cp1252_simd" {
+    // Mixed inline XHTML keeps inter-element space intact under compact XML parsing
+    let atom_xhtml: str = "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n  <id>f1</id>\n  <entry>\n    <id>e1</id>\n    <title>Space Check</title>\n    <content type=\"xhtml\"><div xmlns=\"http://www.w3.org/1999/xhtml\"><p><i>one</i> <b>two</b></p></div></content>\n  </entry>\n</feed>"
+    let f: Feed = parse(atom_xhtml)?
+    let .Some(c) = f.entries[0].content else { assert false; return }
+    assert c.body == .Some("<p><i>one</i> <b>two</b></p>")
+
+    // Public `parse_xml_doc` remains lossless while `parse_xml_doc_compact` skips container indentation
+    let bs: [u8] = atom_xhtml
+    let full_doc: web_feeds.XmlDoc = web_feeds.parse_xml_doc(bs, .None)?
+    let compact_doc: web_feeds.XmlDoc = web_feeds.parse_xml_doc_compact(bs, .None)?
+    let .Some(r_full) = full_doc.root_index else { assert false; return }
+    let .Some(r_comp) = compact_doc.root_index else { assert false; return }
+    assert full_doc.elements[r_full].children.len() > compact_doc.elements[r_comp].children.len()
+
+    // Windows-1252 feed with >64-byte pure-ASCII prefix exercises SIMD `find_non_ascii` bulk copy
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("<?xml version=\"1.0\" encoding=\"windows-1252\"?><rss version=\"2.0\"><channel><title>A very long pure ASCII title prefix exceeding sixty four bytes easily ")
+    buf.push_byte(0x97u8) // em-dash —
+    buf.push_str(" ")
+    buf.push_byte(0x93u8) // left double quote “
+    buf.push_str("ok")
+    buf.push_byte(0x94u8) // right double quote ”
+    buf.push_str("</title></channel></rss>")
+    let f_cp: Feed = parse_bytes(buf.view_of())?
+    assert f_cp.title == .Some(Text.plain("A very long pure ASCII title prefix exceeding sixty four bytes easily — “ok”"))
+}
