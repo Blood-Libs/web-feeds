@@ -186,7 +186,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `feed-rs` 3.1.1 + `texting_robots` 0.2.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`11895379030403205374`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `feed-rs` 3.1.1 + `texting_robots` 0.2.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`11895379030403205374`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse RSS 2.0 (100 items) + Atom 1.0 (100 entries) + JSON Feed 1.1 (80 items), plus parse a 200-rule `robots.txt` and evaluate 300 URLs across 3 user-agents (253 KiB bundle).
 
