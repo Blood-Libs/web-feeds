@@ -1,0 +1,11 @@
+/// `web_feeds`: Pure Blood (`caps: []`, 0 `unsafe`) Web Standards kit providing:
+/// - `web_feeds.feed`: Unified RSS 0.9x/1.0/2.0, Atom 0.3/1.0, and JSON Feed 1.0/1.1 parser
+/// - `web_feeds.robots`: RFC 9309 Robots Exclusion Protocol parser and URL matcher
+/// - `web_feeds.sitemap`: Sitemap XML (`<urlset>`) and Sitemap Index (`<sitemapindex>`) parser & generator
+Package {
+    name: "web_feeds"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [Dep { name: "xml", source: .Blood }]
+}

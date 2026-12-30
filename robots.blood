@@ -1,0 +1,644 @@
+/// RFC 9309 (Robots Exclusion Protocol) parser and URL matcher, inspired by `texting_robots`
+/// and Google's reference `robotstxt` parser.
+///
+/// Features:
+/// - 500 KiB RFC 9309 byte cap (configurable via `Options`), UTF-8 BOM stripping (full & partial),
+///   `\r\n`/`\n`/`\r`/`\x00` line endings, and `#` comments.
+/// - Grouped `User-agent` blocks (case-insensitive, most-specific product-token match with `*`
+///   fallback, split groups merged).
+/// - `Allow`, `Disallow` (plus common webmaster typos and colonless directives), `Sitemap`,
+///   and `Crawl-delay`.
+/// - Wildcards (`*`) and end-of-path anchor (`$`) matched in linear O(N+M) time with zero regex
+///   backtracking / ReDoS risk.
+/// - Longest-match precedence where `Allow` wins equal-length ties.
+/// - RFC 9309 §2.2.2 percent-encoding normalization (non-ASCII UTF-8 encoded as uppercase `%XX`,
+///   existing `%xx` hex digits uppercased, reserved delimiters kept distinct).
+namespace web_feeds.robots
+
+/// Default RFC 9309 §2.5 file size limit: 500 KiB (512,000 bytes).
+pub const MAX_BYTES_RFC9309: u64 = 512_000
+
+/// Options controlling `robots.txt` parsing limits.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Maximum bytes read from `robots.txt` before truncating cleanly at a line boundary.
+    /// Defaults to `MAX_BYTES_RFC9309` (500 KiB). Set to `0` for unlimited.
+    pub max_bytes: u64 = 512_000
+}
+
+/// Default RFC 9309 options (500 KiB cap).
+pub fn Options.standard() -> Options {
+    Options {}
+}
+
+/// Error returned by `robots_url` when the target URL cannot yield a `/robots.txt` URL.
+@derive(Eq, Show)
+pub enum RobotsError {
+    InvalidUrl { url: str, reason: str }
+    UnsupportedScheme { url: str, scheme: str }
+}
+
+/// A single compiled `Allow` or `Disallow` rule.
+@derive(Eq, Show)
+pub struct Rule {
+    pub allow: bool
+    /// RFC 9309 percent-normalized rule pattern as specified (used for length precedence).
+    pub pattern: str
+    /// Byte length of `pattern` (RFC 9309 §2.2.2 longest-match metric).
+    pub match_len: u64
+    /// Pattern with consecutive `*` collapsed and trailing `$` stripped for O(N+M) matching.
+    priv compiled: str
+    /// True when the original pattern ended with `$` (end-of-path anchor).
+    priv end_anchor: bool
+}
+
+/// One `User-agent` group inside a parsed `robots.txt` document.
+@derive(Eq, Show)
+pub struct Group {
+    pub user_agents: Vec<str>
+    pub rules: Vec<Rule>
+    pub crawl_delay: Option<f64>
+}
+
+/// A parsed `robots.txt` document, reusable across any number of user-agents.
+@derive(Eq, Show)
+pub struct RobotsTxt {
+    pub groups: Vec<Group>
+    pub sitemaps: Vec<str>
+    pub default_crawl_delay: Option<f64>
+    pub truncated: bool
+    priv has_user_agents: bool
+    priv orphan_rules: Vec<Rule>
+}
+
+/// A `robots.txt` evaluator compiled for one specific user-agent (mirrors `texting_robots::Robot`).
+@derive(Eq, Show)
+pub struct Robot {
+    pub user_agent: str
+    pub rules: Vec<Rule>
+    pub delay: Option<f64>
+    pub sitemaps: Vec<str>
+    pub truncated: bool
+}
+
+/// Construct the `/robots.txt` URL for a given `http://` or `https://` page URL,
+/// stripping any embedded userinfo, path, query, and fragment while preserving non-default ports.
+pub fn robots_url(raw_url: str) -> str fails { RobotsError } {
+    let parsed: std.url.Url = std.url.parse(raw_url) catch {
+        std.Malformed { .. } => fail RobotsError.InvalidUrl {
+            url: raw_url.clone(),
+            reason: "malformed URL",
+        },
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail RobotsError.UnsupportedScheme {
+            url: raw_url.clone(),
+            scheme: parsed.scheme.clone(),
+        }
+    }
+    if parsed.host.is_empty() {
+        fail RobotsError.InvalidUrl {
+            url: raw_url.clone(),
+            reason: "missing host",
+        }
+    }
+    let out: str = ""
+    out.push(parsed.scheme)
+    out.push("://")
+    out.push(parsed.host)
+    if parsed.port is .Some(p) {
+        out.push(":")
+        std.text.push_u64(mut out, p.to_u64())
+    }
+    out.push("/robots.txt")
+    out
+}
+
+/// Parse a `robots.txt` UTF-8 string with default RFC 9309 options (500 KiB limit).
+pub fn parse(input: str) -> RobotsTxt {
+    let bs: [u8] = input
+    parse_with_options(bs, Options.standard())
+}
+
+/// Parse raw `robots.txt` bytes with default RFC 9309 options (500 KiB limit).
+pub fn parse_bytes(input: [u8]) -> RobotsTxt {
+    parse_with_options(input, Options.standard())
+}
+
+/// Parse raw `robots.txt` bytes with explicit `Options`.
+pub fn parse_with_options(input: [u8], opts: Options) -> RobotsTxt {
+    let truncated: bool = false
+    let slice: [u8] = if opts.max_bytes > 0u64 && input.len > opts.max_bytes {
+        truncated = true
+        let cut: u64 = opts.max_bytes
+        // If cut lands mid-line (next byte is not a line ending), back up to last line break
+        // so a truncated directive (e.g. `Disallow: /sec` cut from `/secret`) is not misread.
+        let next_b: u8 = input[cut]
+        if next_b != '\n' && next_b != '\r' && next_b != 0u8 {
+            let k: u64 = cut
+            while k > 0u64 && input[k - 1u64] != '\n' && input[k - 1u64] != '\r' && input[k - 1u64] != 0u8 {
+                k -= 1u64
+            }
+            input[0..k]
+        } else {
+            input[0..cut]
+        }
+    } else {
+        input
+    }
+
+    // Strip leading UTF-8 BOM (full 0xEF 0xBB 0xBF or partial 0xEF / 0xEF 0xBB per Google C++ spec)
+    let pos: u64 = 0u64
+    if pos < slice.len && slice[pos] == 0xEFu8 {
+        pos += 1u64
+        if pos < slice.len && slice[pos] == 0xBBu8 {
+            pos += 1u64
+            if pos < slice.len && slice[pos] == 0xBFu8 {
+                pos += 1u64
+            }
+        }
+    }
+
+    let groups: Vec<Group> = []
+    let sitemaps: Vec<str> = []
+    let orphan_rules: Vec<Rule> = []
+    let default_crawl_delay: Option<f64> = .None
+    let has_user_agents: bool = false
+    let in_ua_header: bool = false
+
+    let n: u64 = slice.len
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && slice[pos] != '\n' && slice[pos] != '\r' && slice[pos] != 0u8 {
+            pos += 1u64
+        }
+        let line: [u8] = slice[line_start..pos]
+        // Consume line ending (`\r\n`, `\r`, `\n`, or `\x00`)
+        if pos < n {
+            if slice[pos] == '\r' {
+                pos += 1u64
+                if pos < n && slice[pos] == '\n' {
+                    pos += 1u64
+                }
+            } else {
+                pos += 1u64
+            }
+        }
+
+        match parse_directive_line(line) {
+            .UserAgent { value } => {
+                if valid_utf8_nonempty(value) {
+                    let ua: str = std.text.ascii_lower_str(std.text.from_utf8_lossy(value))
+                    has_user_agents = true
+                    if !in_ua_header || groups.is_empty() {
+                        groups.push(Group { user_agents: [], rules: [], crawl_delay: .None })
+                        in_ua_header = true
+                    }
+                    let g_idx: u64 = groups.len() - 1u64
+                    groups[g_idx].user_agents.push(ua)
+                }
+            },
+            .Allow { value } => {
+                in_ua_header = false
+                if valid_utf8_nonempty(value) {
+                    let pat: str = normalize_percent_bytes(value)
+                    let rule: Rule = compile_rule(true, move pat)
+                    if has_user_agents && !groups.is_empty() {
+                        let g_idx: u64 = groups.len() - 1u64
+                        groups[g_idx].rules.push(rule)
+                    } else {
+                        orphan_rules.push(rule)
+                    }
+                }
+            },
+            .Disallow { value } => {
+                in_ua_header = false
+                // Empty `Disallow:` adds no restriction per RFC 9309 §2.2.2
+                if valid_utf8_nonempty(value) {
+                    let pat: str = normalize_percent_bytes(value)
+                    let rule: Rule = compile_rule(false, move pat)
+                    if has_user_agents && !groups.is_empty() {
+                        let g_idx: u64 = groups.len() - 1u64
+                        groups[g_idx].rules.push(rule)
+                    } else {
+                        orphan_rules.push(rule)
+                    }
+                }
+            },
+            .Sitemap { value } => {
+                // Sitemap applies globally and does NOT break consecutive User-agent headers
+                if valid_utf8_nonempty(value) {
+                    sitemaps.push(std.text.from_utf8_lossy(value))
+                }
+            },
+            .CrawlDelay { value } => {
+                if parse_nonneg_f64(value) is .Some(d) {
+                    in_ua_header = false
+                    if has_user_agents && !groups.is_empty() {
+                        let g_idx: u64 = groups.len() - 1u64
+                        if groups[g_idx].crawl_delay is .None {
+                            groups[g_idx].crawl_delay = .Some(d)
+                        }
+                    } else if default_crawl_delay is .None {
+                        default_crawl_delay = .Some(d)
+                    }
+                }
+            },
+            .Ignored => {},
+        }
+    }
+
+    RobotsTxt {
+        groups,
+        sitemaps,
+        default_crawl_delay,
+        truncated,
+        has_user_agents,
+        orphan_rules,
+    }
+}
+
+/// Build a compiled `Robot` evaluator for `user_agent` directly from raw `robots.txt` bytes.
+pub fn Robot.new(user_agent: str, txt: [u8]) -> Robot {
+    let parsed: RobotsTxt = parse_bytes(txt)
+    parsed.for_agent(user_agent)
+}
+
+/// Build a compiled `Robot` evaluator for `user_agent` from a pre-parsed `RobotsTxt`.
+///
+/// Implements RFC 9309 §2.2.1 specificity:
+/// 1. Case-insensitive matching of `User-agent` product tokens.
+/// 2. Longest specific match wins (e.g. `Googlebot-News` beats `Googlebot`, which beats `*`).
+/// 3. Multiple groups naming the same winning user-agent are merged.
+/// 4. Falls back to `*` groups only when no specific user-agent matched.
+/// 5. If the file had no `User-agent:` lines at all, top-level rules apply to all agents.
+pub fn RobotsTxt.for_agent(doc: RobotsTxt, user_agent: str) -> Robot {
+    let ua_lower: str = std.text.ascii_lower_str(user_agent.trim())
+    let rules: Vec<Rule> = []
+    let delay: Option<f64> = .None
+
+    if !doc.has_user_agents {
+        for r in doc.orphan_rules {
+            rules.push(r.clone())
+        }
+        delay = doc.default_crawl_delay
+    } else {
+        // Pass 1: find the longest specific user-agent match across all groups
+        let best_len: u64 = 0u64
+        for g in doc.groups {
+            for candidate in g.user_agents {
+                if candidate != "*" {
+                    let mlen: u64 = ua_match_len(candidate, ua_lower)
+                    if mlen > best_len {
+                        best_len = mlen
+                    }
+                }
+            }
+        }
+
+        // Pass 2: merge all groups matching `best_len` (or `*` when `best_len == 0`)
+        for g in doc.groups {
+            let matches_group: bool = for candidate in g.user_agents {
+                if best_len > 0u64 {
+                    if candidate != "*" && ua_match_len(candidate, ua_lower) == best_len {
+                        break true
+                    }
+                } else if candidate == "*" {
+                    break true
+                }
+            } else {
+                false
+            }
+            if matches_group {
+                for r in g.rules {
+                    rules.push(r.clone())
+                }
+                if delay is .None && g.crawl_delay is .Some(d) {
+                    delay = .Some(d)
+                }
+            }
+        }
+
+        if delay is .None {
+            delay = doc.default_crawl_delay
+        }
+    }
+
+    Robot {
+        user_agent: user_agent.clone(),
+        rules,
+        delay,
+        sitemaps: doc.sitemaps.clone(),
+        truncated: doc.truncated,
+    }
+}
+
+/// Convenience check against a parsed `RobotsTxt` without retaining a `Robot` handle.
+pub fn RobotsTxt.is_allowed(doc: RobotsTxt, user_agent: str, url: str) -> bool {
+    doc.for_agent(user_agent).allowed(url)
+}
+
+/// Check whether `url` (absolute `http(s)://...` or relative `/path?query`) is allowed
+/// for this `Robot` under RFC 9309 longest-match precedence (`Allow` wins ties).
+pub fn Robot.allowed(r: Robot, url: str) -> bool {
+    let path: str = normalize_url_path(url)
+    if path == "/robots.txt" {
+        return true
+    }
+    let best_len: u64 = 0u64
+    let best_allow: bool = true
+    let matched: bool = false
+
+    for rule in r.rules {
+        if rule.matches(path) {
+            if !matched || rule.match_len > best_len {
+                matched = true
+                best_len = rule.match_len
+                best_allow = rule.allow
+            } else if rule.match_len == best_len && rule.allow {
+                best_allow = true
+            }
+        }
+    }
+
+    if matched { best_allow } else { true }
+}
+
+/// Return true if `rule` matches the RFC 9309 percent-normalized path `path`.
+pub fn Rule.matches(rule: Rule, path: str) -> bool {
+    let p: [u8] = rule.compiled
+    let t: [u8] = path
+    glob_match(p, t, rule.end_anchor)
+}
+
+/// Normalize a rule pattern per RFC 9309 §2.2.2:
+/// - Non-ASCII bytes (`>= 0x80`), controls (`<= 0x20`, `0x7F`), and `" < > \`` are percent-encoded
+///   using uppercase hex digits (`%E3%83%84`).
+/// - Existing `%xx` hex escapes are normalized to uppercase (`%e3` -> `%E3`), keeping reserved
+///   and already-encoded ASCII bytes intact (so `%2F` stays distinct from `/`).
+pub fn normalize_pattern(s: str) -> str {
+    let bs: [u8] = s
+    normalize_percent_bytes(bs)
+}
+
+/// Extract and RFC 9309 percent-normalize the path + query of an absolute or relative URL.
+/// Strips any `#fragment` from absolute URLs; empty input yields `"/"`.
+pub fn normalize_url_path(raw_url: str) -> str {
+    if raw_url.is_empty() {
+        return "/"
+    }
+    // Check if `raw_url` is an absolute URL (e.g. `https://example.com/a/b?q=1`)
+    let parsed_opt: Option<std.url.Url> = try {
+        .Some(std.url.parse(raw_url)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed_opt is .Some(u) {
+        let out: str = if u.path.is_empty() { "/" } else { u.path }
+        if u.query is .Some(q) {
+            out.push("?")
+            out.push(q)
+        }
+        return normalize_pattern(out)
+    }
+    // Relative path: strip optional `#fragment` and normalize percent-encoding
+    let bs: [u8] = raw_url
+    let end: u64 = bs.len
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '#' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    normalize_percent_bytes(bs[0..end])
+}
+
+/// Match length of `rule_ua` against `caller_ua` (both already ASCII-lowercased), or `0` if
+/// no match. Matches either exact equality or prefix ending at a product-token boundary
+/// (`-`, `/`, `_`, space, `;`, `)`).
+priv fn ua_match_len(rule_ua: str, caller_ua: str) -> u64 {
+    let rb: [u8] = rule_ua
+    let cb: [u8] = caller_ua
+    if rb.len == 0u64 || rb.len > cb.len { return 0u64 }
+    if !std.bytes.eq(cb[0..rb.len], rb) { return 0u64 }
+    if rb.len == cb.len { return rb.len }
+    let next: u8 = cb[rb.len]
+    if next == '-' || next == '/' || next == '_' || next == ' ' || next == '\t' || next == ';' || next == ')' {
+        rb.len
+    } else {
+        0u64
+    }
+}
+
+priv fn compile_rule(allow: bool, move normalized: str) -> Rule {
+    let bs: [u8] = normalized
+    let match_len: u64 = bs.len
+    let end_anchor: bool = bs.len > 0u64 && bs[bs.len - 1u64] == '$'
+    let limit: u64 = if end_anchor { bs.len - 1u64 } else { bs.len }
+    // Collapse consecutive `*` runs into a single `*` so pathological rules (`/***...***x`)
+    // match in linear time while preserving `match_len` for RFC 9309 precedence.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit)
+    let i: u64 = 0u64
+    let prev_star: bool = false
+    while i < limit {
+        let b: u8 = bs[i]
+        if b == '*' {
+            if !prev_star {
+                out.push_byte('*')
+                prev_star = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_star = false
+        }
+        i += 1u64
+    }
+    Rule {
+        allow,
+        pattern: normalized,
+        match_len,
+        compiled: std.bytes.Bytes.into_str_lossy(move out),
+        end_anchor,
+    }
+}
+
+/// Linear-time two-pointer wildcard matcher supporting arbitrary `*` wildcards and optional
+/// end-of-string anchor (`end_anchor`). Worst-case O(N + M), O(1) extra space, zero ReDoS.
+priv fn glob_match(pat: [u8], text: [u8], end_anchor: bool) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_star: bool = false
+    let star_pi: u64 = 0u64
+    let star_ti: u64 = 0u64
+
+    loop {
+        if pi < pat.len && pat[pi] == '*' {
+            has_star = true
+            star_pi = pi
+            star_ti = ti
+            pi += 1u64
+        } else if pi < pat.len && ti < text.len && pat[pi] == text[ti] {
+            pi += 1u64
+            ti += 1u64
+        } else if pi == pat.len {
+            if !end_anchor || ti == text.len {
+                return true
+            }
+            if has_star && star_ti < text.len {
+                star_ti += 1u64
+                ti = star_ti
+                pi = star_pi + 1u64
+            } else {
+                return false
+            }
+        } else if has_star && ti < text.len {
+            star_ti += 1u64
+            ti = star_ti
+            pi = star_pi + 1u64
+        } else {
+            return false
+        }
+    }
+}
+
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+priv fn normalize_percent_bytes(bs: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    let n: u64 = bs.len
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '%' && i + 2u64 < n && std.text.is_ascii_hexdigit(bs[i + 1u64]) && std.text.is_ascii_hexdigit(bs[i + 2u64]) {
+            out.push_byte('%')
+            out.push_byte(std.text.ascii_upper(bs[i + 1u64]))
+            out.push_byte(std.text.ascii_upper(bs[i + 2u64]))
+            i += 3u64
+        } else if b >= 0x80u8 || b <= 0x20u8 || b == 0x7Fu8 || b == '"' || b == '<' || b == '>' || b == '`' {
+            out.push_byte('%')
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@derive(Copy)
+priv enum ParsedLine {
+    UserAgent { value: [u8] }
+    Allow { value: [u8] }
+    Disallow { value: [u8] }
+    Sitemap { value: [u8] }
+    CrawlDelay { value: [u8] }
+    Ignored
+}
+
+priv fn parse_directive_line(raw_line: [u8]) -> ParsedLine {
+    // Strip trailing `#` comment
+    let end: u64 = raw_line.len
+    let k: u64 = 0u64
+    while k < raw_line.len {
+        if raw_line[k] == '#' {
+            end = k
+            break
+        }
+        k += 1u64
+    }
+    let line: [u8] = trim_ascii_hws(raw_line[0..end])
+    if line.len == 0u64 { return .Ignored }
+
+    // Match known directives (longest two-word phrases first so `user agent` / `site map` / `crawl delay`
+    // are recognized before falling back to whitespace separator).
+    if match_directive_value(line, "user-agent") is .Some(v) { return .UserAgent { value: v } }
+    if match_directive_value(line, "user agent") is .Some(v) { return .UserAgent { value: v } }
+    if match_directive_value(line, "useragent") is .Some(v) { return .UserAgent { value: v } }
+
+    if match_directive_value(line, "allow") is .Some(v) { return .Allow { value: v } }
+
+    if match_directive_value(line, "disallow") is .Some(v) { return .Disallow { value: v } }
+    if match_directive_value(line, "dissallow") is .Some(v) { return .Disallow { value: v } }
+    if match_directive_value(line, "dissalow") is .Some(v) { return .Disallow { value: v } }
+    if match_directive_value(line, "disalow") is .Some(v) { return .Disallow { value: v } }
+    if match_directive_value(line, "diasllow") is .Some(v) { return .Disallow { value: v } }
+    if match_directive_value(line, "disallaw") is .Some(v) { return .Disallow { value: v } }
+
+    if match_directive_value(line, "sitemap") is .Some(v) { return .Sitemap { value: v } }
+    if match_directive_value(line, "site-map") is .Some(v) { return .Sitemap { value: v } }
+    if match_directive_value(line, "site map") is .Some(v) { return .Sitemap { value: v } }
+
+    if match_directive_value(line, "crawl-delay") is .Some(v) { return .CrawlDelay { value: v } }
+    if match_directive_value(line, "crawl delay") is .Some(v) { return .CrawlDelay { value: v } }
+    if match_directive_value(line, "crawldelay") is .Some(v) { return .CrawlDelay { value: v } }
+
+    .Ignored
+}
+
+/// If `line` starts with `keyword` (ASCII case-insensitive) followed by optional spaces + `:`
+/// OR at least one space/tab, return the trimmed value slice.
+priv fn match_directive_value(line: [u8], keyword: str) -> Option<[u8]> from { line } {
+    let kb: [u8] = keyword
+    if line.len < kb.len { return .None }
+    let i: u64 = 0u64
+    while i < kb.len {
+        if std.text.ascii_lower(line[i]) != kb[i] { return .None }
+        i += 1u64
+    }
+    let after: u64 = kb.len
+    let spaces: u64 = 0u64
+    while after < line.len && (line[after] == ' ' || line[after] == '\t') {
+        after += 1u64
+        spaces += 1u64
+    }
+    if after < line.len && line[after] == ':' {
+        return .Some(trim_ascii_hws(line[after + 1u64..line.len]))
+    }
+    if spaces > 0u64 {
+        return .Some(trim_ascii_hws(line[after..line.len]))
+    }
+    .None
+}
+
+priv fn trim_ascii_hws(bs: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = bs.len
+    while lo < hi && (bs[lo] == ' ' || bs[lo] == '\t') {
+        lo += 1u64
+    }
+    while hi > lo && (bs[hi - 1u64] == ' ' || bs[hi - 1u64] == '\t') {
+        hi -= 1u64
+    }
+    bs[lo..hi]
+}
+
+priv fn valid_utf8_nonempty(bs: [u8]) -> bool {
+    if bs.len == 0u64 { return false }
+    try {
+        std.bytes.validate_utf8(bs)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn parse_nonneg_f64(bs: [u8]) -> Option<f64> {
+    if !valid_utf8_nonempty(bs) { return .None }
+    let s: str = std.text.from_utf8_lossy(bs)
+    let v: f64 = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if std.f64.is_finite(v) && v >= 0.0 {
+        .Some(v)
+    } else {
+        .None
+    }
+}

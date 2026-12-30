@@ -1,0 +1,231 @@
+/// Comprehensive test suite for `web_feeds.sitemap` (`<urlset>`, `<sitemapindex>`,
+/// Image, News, XHTML hreflang extensions, XML generation, round-trip, and validation).
+namespace web_feeds.sitemap
+
+test "sitemap_parse_standard_urlset" {
+    let xml_doc: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <url>\n    <loc>https://example.com/</loc>\n    <lastmod>2026-12-29</lastmod>\n    <changefreq>daily</changefreq>\n    <priority>1.0</priority>\n  </url>\n  <url>\n    <loc>https://example.com/blog/post?a=1&amp;b=2</loc>\n    <lastmod>2026-12-28T15:30:00+02:00</lastmod>\n    <changefreq>WEEKLY</changefreq>\n    <priority>0.8</priority>\n  </url>\n  <url>\n    <loc>https://example.com/archive</loc>\n    <lastmod>2025-06</lastmod>\n    <changefreq>never</changefreq>\n    <priority>0.0</priority>\n  </url>\n</urlset>"
+
+    let set: UrlSet = parse_urlset(xml_doc)?
+    assert set.urls.len() == 3
+
+    assert set.urls[0].loc == "https://example.com/"
+    assert set.urls[0].lastmod == .Some("2026-12-29")
+    assert set.urls[0].lastmod_datetime == .Some(web_feeds.DateTime.utc(2026, 12, 29, 0, 0, 0))
+    assert set.urls[0].changefreq == .Some(.Daily)
+    assert set.urls[0].priority == .Some(1.0)
+
+    assert set.urls[1].loc == "https://example.com/blog/post?a=1&b=2"
+    assert set.urls[1].lastmod_datetime == .Some(web_feeds.DateTime.utc(2026, 12, 28, 13, 30, 0))
+    assert set.urls[1].changefreq == .Some(.Weekly)
+    assert set.urls[1].priority == .Some(0.8)
+
+    assert set.urls[2].lastmod_datetime == .Some(web_feeds.DateTime.utc(2025, 6, 1, 0, 0, 0))
+    assert set.urls[2].changefreq == .Some(.Never)
+    assert set.urls[2].priority == .Some(0.0)
+}
+
+test "sitemap_parse_image_news_and_multilingual_hreflang_extensions" {
+    let xml_doc: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"\n        xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\"\n        xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"\n        xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n  <url>\n    <loc>https://example.com/en/news/blood-v026</loc>\n    <lastmod>2026-12-29T10:00:00Z</lastmod>\n    <changefreq>hourly</changefreq>\n    <priority>0.9</priority>\n    <xhtml:link rel=\"alternate\" hreflang=\"en\" href=\"https://example.com/en/news/blood-v026\"/>\n    <xhtml:link rel=\"alternate\" hreflang=\"pt-BR\" href=\"https://example.com/pt-br/noticias/blood-v026\"/>\n    <xhtml:link rel=\"alternate\" hreflang=\"es\" href=\"https://example.com/es/noticias/blood-v026\"/>\n    <xhtml:link rel=\"alternate\" hreflang=\"x-default\" href=\"https://example.com/en/news/blood-v026\"/>\n    <image:image>\n      <image:loc>https://cdn.example.com/img/cover.png</image:loc>\n      <image:caption>Blood language release cover</image:caption>\n      <image:geo_location>Sao Paulo, Brazil</image:geo_location>\n      <image:title>Blood v0.0.26</image:title>\n      <image:license>https://creativecommons.org/licenses/by/4.0/</image:license>\n    </image:image>\n    <image:image>\n      <image:loc>https://cdn.example.com/img/bench.png</image:loc>\n    </image:image>\n    <news:news>\n      <news:publication>\n        <news:name>Tech Daily</news:name>\n        <news:language>en</news:language>\n      </news:publication>\n      <news:publication_date>2026-12-29T09:30:00-03:00</news:publication_date>\n      <news:title>Blood v0.0.26 Ships Pure Web Standards</news:title>\n      <news:keywords>blood, systems, wasm, compilers</news:keywords>\n      <news:genres>Blog, PressRelease</news:genres>\n      <news:stock_tickers>NASDAQ:GOOG, NYSE:IBM</news:stock_tickers>\n    </news:news>\n  </url>\n</urlset>"
+
+    let parsed: Sitemap = parse(xml_doc)?
+    let .UrlSet { set } = parsed else {
+        assert false
+        return
+    }
+    assert set.urls.len() == 1
+    let u: view UrlEntry = set.urls[0]
+
+    assert u.alternates.len() == 4
+    assert u.alternates[0].hreflang == "en"
+    assert u.alternates[1].hreflang == "pt-BR"
+    assert u.alternates[1].href == "https://example.com/pt-br/noticias/blood-v026"
+    assert u.alternates[3].hreflang == "x-default"
+
+    assert u.images.len() == 2
+    assert u.images[0].loc == "https://cdn.example.com/img/cover.png"
+    assert u.images[0].caption == .Some("Blood language release cover")
+    assert u.images[0].geo_location == .Some("Sao Paulo, Brazil")
+    assert u.images[0].title == .Some("Blood v0.0.26")
+    assert u.images[0].license == .Some("https://creativecommons.org/licenses/by/4.0/")
+    assert u.images[1].loc == "https://cdn.example.com/img/bench.png"
+    assert u.images[1].caption is .None
+
+    let .Some(ne) = u.news else {
+        assert false
+        return
+    }
+    assert ne.publication.name == "Tech Daily"
+    assert ne.publication.language == "en"
+    assert ne.publication_date == .Some("2026-12-29T09:30:00-03:00")
+    assert ne.publication_datetime == .Some(web_feeds.DateTime.utc(2026, 12, 29, 12, 30, 0))
+    assert ne.title == "Blood v0.0.26 Ships Pure Web Standards"
+    assert ne.keywords.len() == 4
+    assert ne.keywords[0] == "blood"
+    assert ne.keywords[3] == "compilers"
+    assert ne.genres.len() == 2
+    assert ne.genres[1] == "PressRelease"
+    assert ne.stock_tickers.len() == 2
+    assert ne.stock_tickers[0] == "NASDAQ:GOOG"
+}
+
+test "sitemap_parse_sitemapindex_and_bom" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte(0xEFu8)
+    buf.push_byte(0xBBu8)
+    buf.push_byte(0xBFu8)
+    buf.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n  <sitemap>\n    <loc>https://example.com/sitemap-posts.xml</loc>\n    <lastmod>2026-12-01T18:23:17+00:00</lastmod>\n  </sitemap>\n  <sitemap>\n    <loc>https://example.com/sitemap-pages.xml</loc>\n    <lastmod>2026</lastmod>\n  </sitemap>\n  <sitemap>\n    <loc>https://example.com/sitemap-products.xml</loc>\n  </sitemap>\n</sitemapindex>")
+
+    let parsed: Sitemap = parse_bytes(buf.view_of())?
+    let .Index { index } = parsed else {
+        assert false
+        return
+    }
+    assert index.sitemaps.len() == 3
+    assert index.sitemaps[0].loc == "https://example.com/sitemap-posts.xml"
+    assert index.sitemaps[0].lastmod_datetime == .Some(web_feeds.DateTime.utc(2026, 12, 1, 18, 23, 17))
+    assert index.sitemaps[1].lastmod == .Some("2026")
+    assert index.sitemaps[1].lastmod_datetime == .Some(web_feeds.DateTime.utc(2026, 1, 1, 0, 0, 0))
+    assert index.sitemaps[2].lastmod is .None
+}
+
+test "sitemap_xml_generator_namespaces_escaping_and_roundtrip" {
+    // 1. Minimal UrlSet omits unused extension namespaces
+    let plain_u: UrlEntry = UrlEntry.new("https://example.com/search?q=a&lang=en")
+    plain_u.lastmod = .Some("2026-12-29")
+    plain_u.changefreq = .Some(.Daily)
+    plain_u.priority = .Some(0.75)
+    let plain_set: UrlSet = UrlSet { urls: [plain_u] }
+    let plain_xml: str = urlset_to_xml(plain_set)
+    assert plain_xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    assert !plain_xml.contains("xmlns:image")
+    assert !plain_xml.contains("xmlns:news")
+    assert !plain_xml.contains("xmlns:xhtml")
+    assert plain_xml.contains("https://example.com/search?q=a&amp;lang=en")
+    assert plain_xml.contains("<priority>0.75</priority>")
+
+    let reparsed_plain: UrlSet = parse_urlset(plain_xml)?
+    assert reparsed_plain.urls.len() == 1
+    assert reparsed_plain.urls[0].loc == "https://example.com/search?q=a&lang=en"
+    assert reparsed_plain.urls[0].priority == .Some(0.75)
+    assert reparsed_plain.urls[0].changefreq == .Some(.Daily)
+
+    // 2. Full UrlSet with Image + News + XHTML round-trips cleanly
+    let full_u: UrlEntry = UrlEntry.new("https://example.com/article?id=1&ref=rss")
+    full_u.lastmod = .Some("2026-12-29T12:00:00Z")
+    full_u.lastmod_datetime = .Some(web_feeds.DateTime.utc(2026, 12, 29, 12, 0, 0))
+    full_u.changefreq = .Some(.Always)
+    full_u.priority = .Some(1.0)
+    full_u.alternates.push(AlternateLink.alternate("pt-BR", "https://example.com/pt/article?id=1&ref=rss"))
+    full_u.alternates.push(AlternateLink.alternate("en", "https://example.com/en/article?id=1&ref=rss"))
+    let img: ImageEntry = ImageEntry.new("https://cdn.example.com/a&b.jpg")
+    img.title = .Some("Cover <1> & \"quotes\"")
+    img.caption = .Some("Hero image")
+    full_u.images.push(img)
+    full_u.news = .Some(NewsEntry {
+        publication: NewsPublication { name: "Nerd & Tech", language: "pt" },
+        publication_date: .Some("2026-12-29T12:00:00Z"),
+        publication_datetime: .Some(web_feeds.DateTime.utc(2026, 12, 29, 12, 0, 0)),
+        title: "Breaking: <XML> & RSS",
+        keywords: ["tech", "feeds"],
+        genres: ["Blog"],
+        stock_tickers: [],
+    })
+
+    let full_set: UrlSet = UrlSet { urls: [full_u] }
+    let full_xml: str = to_xml(.UrlSet { set: full_set.clone() })
+    assert full_xml.contains("xmlns:image=\"http://www.google.com/schemas/sitemap-image/1.1\"")
+    assert full_xml.contains("xmlns:news=\"http://www.google.com/schemas/sitemap-news/0.9\"")
+    assert full_xml.contains("xmlns:xhtml=\"http://www.w3.org/1999/xhtml\"")
+
+    let reparsed_full: Sitemap = parse(full_xml)?
+    assert reparsed_full == .UrlSet { set: full_set }
+
+    // 3. SitemapIndex round-trip
+    let s1: SitemapEntry = SitemapEntry.new("https://example.com/s1.xml?p=1&v=2")
+    s1.lastmod = .Some("2026-12-29T00:00:00Z")
+    s1.lastmod_datetime = .Some(web_feeds.DateTime.utc(2026, 12, 29, 0, 0, 0))
+    let idx: SitemapIndex = SitemapIndex { sitemaps: [s1, SitemapEntry.new("https://example.com/s2.xml")] }
+    let idx_xml: str = index_to_xml(idx)
+    let reparsed_idx: SitemapIndex = parse_index(idx_xml)?
+    assert reparsed_idx == idx
+}
+
+test "sitemap_all_changefreq_priorities_legacy_084_and_datetime_emit" {
+    let freqs: Vec<ChangeFreq> = [.Always, .Hourly, .Daily, .Weekly, .Monthly, .Yearly, .Never]
+    let prios: Vec<f64> = [0.0, 0.1, 0.25, 0.3333, 0.5, 0.8, 1.0]
+    let urls: Vec<UrlEntry> = []
+    for i in 0u64..freqs.len() {
+        let loc: str = "https://example.com/p/"
+        std.text.push_u64(mut loc, i)
+        let u: UrlEntry = UrlEntry.new(move loc)
+        u.lastmod_datetime = .Some(web_feeds.DateTime.utc(2026, 12, 29, 10, 0, 0))
+        u.changefreq = .Some(freqs[i])
+        u.priority = .Some(prios[i])
+        urls.push(u)
+    }
+    let generated: str = urlset_to_xml(UrlSet { urls })
+    assert generated.contains("<lastmod>2026-12-29T10:00:00Z</lastmod>")
+    let reparsed: UrlSet = parse_urlset(generated)?
+    assert reparsed.urls.len() == 7
+    for i in 0u64..freqs.len() {
+        assert reparsed.urls[i].changefreq == .Some(freqs[i])
+        assert reparsed.urls[i].priority == .Some(prios[i])
+        assert reparsed.urls[i].lastmod == .Some("2026-12-29T10:00:00Z")
+    }
+
+    // Legacy Google Sitemap 0.84 namespace
+    let legacy: str = "<urlset xmlns=\"http://www.google.com/schemas/sitemap/0.84\"><url><loc>https://old.example/</loc></url></urlset>"
+    let leg_set: UrlSet = parse_urlset(legacy)?
+    assert leg_set.urls.len() == 1
+    assert leg_set.urls[0].loc == "https://old.example/"
+}
+
+test "sitemap_validation_errors" {
+    let r_root: Result<Sitemap, SitemapError> = try parse("<rss><channel/></rss>")
+    assert match r_root {
+        .Err(.InvalidRoot { tag }) => tag == "rss",
+        _ => false,
+    }
+
+    let r_loc: Result<Sitemap, SitemapError> = try parse("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><priority>0.5</priority></url></urlset>")
+    assert match r_loc {
+        .Err(.MissingField { element, field }) => element == "url" && field == "loc",
+        _ => false,
+    }
+
+    let r_idx_loc: Result<Sitemap, SitemapError> = try parse("<sitemapindex><sitemap><lastmod>2026-01-01</lastmod></sitemap></sitemapindex>")
+    assert match r_idx_loc {
+        .Err(.MissingField { element, field }) => element == "sitemap" && field == "loc",
+        _ => false,
+    }
+
+    let r_prio_hi: Result<Sitemap, SitemapError> = try parse("<urlset><url><loc>https://example.com/</loc><priority>1.5</priority></url></urlset>")
+    assert match r_prio_hi {
+        .Err(.InvalidPriority { value }) => value == "1.5",
+        _ => false,
+    }
+
+    let r_prio_lo: Result<Sitemap, SitemapError> = try parse("<urlset><url><loc>https://example.com/</loc><priority>-0.1</priority></url></urlset>")
+    assert match r_prio_lo {
+        .Err(.InvalidPriority { value }) => value == "-0.1",
+        _ => false,
+    }
+
+    let r_cf: Result<Sitemap, SitemapError> = try parse("<urlset><url><loc>https://example.com/</loc><changefreq>sometimes</changefreq></url></urlset>")
+    assert match r_cf {
+        .Err(.InvalidChangeFreq { value }) => value == "sometimes",
+        _ => false,
+    }
+
+    let r_empty: Result<Sitemap, SitemapError> = try parse("   ")
+    assert match r_empty {
+        .Err(.EmptyDocument) => true,
+        _ => false,
+    }
+
+    let r_unclosed: Result<Sitemap, SitemapError> = try parse("<urlset><url><loc>https://example.com/")
+    assert match r_unclosed {
+        .Err(.Xml { .. }) => true,
+        _ => false,
+    }
+}

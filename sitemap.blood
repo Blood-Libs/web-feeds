@@ -1,0 +1,606 @@
+/// Sitemap XML 0.9 (`<urlset>`) and Sitemap Index (`<sitemapindex>`) parser and XML generator,
+/// supporting Google Image, Google News, and XHTML `hreflang` alternate-link extensions.
+namespace web_feeds.sitemap
+
+priv const NS_SITEMAP_09: str = "http://www.sitemaps.org/schemas/sitemap/0.9"
+priv const NS_SITEMAP_084: str = "http://www.google.com/schemas/sitemap/0.84"
+priv const NS_IMAGE_11: str = "http://www.google.com/schemas/sitemap-image/1.1"
+priv const NS_IMAGE_10: str = "http://www.google.com/schemas/sitemap-image/1.0"
+priv const NS_NEWS_09: str = "http://www.google.com/schemas/sitemap-news/0.9"
+priv const NS_XHTML: str = "http://www.w3.org/1999/xhtml"
+
+/// Sitemap protocol maximum entries per file (50,000 URLs / sitemaps).
+pub const MAX_ENTRIES: u64 = 50_000
+
+/// Error returned while parsing a Sitemap XML document.
+@derive(Eq, Show)
+pub enum SitemapError {
+    Xml { at: u64, message: str }
+    EmptyDocument
+    InvalidRoot { tag: str }
+    MissingField { element: str, field: str }
+    InvalidPriority { value: str }
+    InvalidChangeFreq { value: str }
+}
+
+/// Standard Sitemap `<changefreq>` values.
+@derive(Copy, Eq, Hash, Show)
+pub enum ChangeFreq {
+    Always
+    Hourly
+    Daily
+    Weekly
+    Monthly
+    Yearly
+    Never
+}
+
+/// Canonical lowercase string form of `ChangeFreq`.
+pub fn ChangeFreq.as_str(cf: ChangeFreq) -> str {
+    match cf {
+        .Always => "always",
+        .Hourly => "hourly",
+        .Daily => "daily",
+        .Weekly => "weekly",
+        .Monthly => "monthly",
+        .Yearly => "yearly",
+        .Never => "never",
+    }
+}
+
+/// Parse a `<changefreq>` string (ASCII case-insensitive).
+pub fn ChangeFreq.parse(s: str) -> Option<ChangeFreq> {
+    let low: str = std.text.ascii_lower_str(s.trim())
+    if low == "always" { .Some(.Always) }
+    else if low == "hourly" { .Some(.Hourly) }
+    else if low == "daily" { .Some(.Daily) }
+    else if low == "weekly" { .Some(.Weekly) }
+    else if low == "monthly" { .Some(.Monthly) }
+    else if low == "yearly" { .Some(.Yearly) }
+    else if low == "never" { .Some(.Never) }
+    else { .None }
+}
+
+/// One `<image:image>` entry from the Google Image Sitemap extension.
+@derive(Eq, Show)
+pub struct ImageEntry {
+    pub loc: str
+    pub caption: Option<str>
+    pub geo_location: Option<str>
+    pub title: Option<str>
+    pub license: Option<str>
+}
+
+/// Construct a minimal `ImageEntry` with only `loc`.
+pub fn ImageEntry.new(move loc: str) -> ImageEntry {
+    ImageEntry { loc, caption: .None, geo_location: .None, title: .None, license: .None }
+}
+
+/// `<news:publication>` metadata inside `<news:news>`.
+@derive(Eq, Show)
+pub struct NewsPublication {
+    pub name: str
+    pub language: str
+}
+
+/// One `<news:news>` block from the Google News Sitemap extension.
+@derive(Eq, Show)
+pub struct NewsEntry {
+    pub publication: NewsPublication
+    pub publication_date: Option<str>
+    pub publication_datetime: Option<web_feeds.DateTime>
+    pub title: str
+    pub keywords: Vec<str>
+    pub genres: Vec<str>
+    pub stock_tickers: Vec<str>
+}
+
+/// One `<xhtml:link>` alternate language/region link (`hreflang`).
+@derive(Eq, Show)
+pub struct AlternateLink {
+    pub rel: str
+    pub hreflang: str
+    pub href: str
+}
+
+/// Construct a standard `<xhtml:link rel="alternate" hreflang="..." href="..."/>`.
+pub fn AlternateLink.alternate(move hreflang: str, move href: str) -> AlternateLink {
+    AlternateLink { rel: "alternate", hreflang, href }
+}
+
+/// One `<url>` entry inside `<urlset>`.
+@derive(Eq, Show)
+pub struct UrlEntry {
+    pub loc: str
+    pub lastmod: Option<str>
+    pub lastmod_datetime: Option<web_feeds.DateTime>
+    pub changefreq: Option<ChangeFreq>
+    pub priority: Option<f64>
+    pub images: Vec<ImageEntry>
+    pub news: Option<NewsEntry>
+    pub alternates: Vec<AlternateLink>
+}
+
+/// Construct a minimal `UrlEntry` with only `loc`.
+pub fn UrlEntry.new(move loc: str) -> UrlEntry {
+    UrlEntry {
+        loc,
+        lastmod: .None,
+        lastmod_datetime: .None,
+        changefreq: .None,
+        priority: .None,
+        images: [],
+        news: .None,
+        alternates: [],
+    }
+}
+
+/// One `<sitemap>` entry inside `<sitemapindex>`.
+@derive(Eq, Show)
+pub struct SitemapEntry {
+    pub loc: str
+    pub lastmod: Option<str>
+    pub lastmod_datetime: Option<web_feeds.DateTime>
+}
+
+/// Construct a minimal `SitemapEntry` with only `loc`.
+pub fn SitemapEntry.new(move loc: str) -> SitemapEntry {
+    SitemapEntry { loc, lastmod: .None, lastmod_datetime: .None }
+}
+
+/// Parsed `<urlset>` document.
+@derive(Eq, Show)
+pub struct UrlSet {
+    pub urls: Vec<UrlEntry>
+}
+
+/// Parsed `<sitemapindex>` document.
+@derive(Eq, Show)
+pub struct SitemapIndex {
+    pub sitemaps: Vec<SitemapEntry>
+}
+
+/// Auto-detected Sitemap XML document: either a `<urlset>` or a `<sitemapindex>`.
+@derive(Eq, Show)
+pub enum Sitemap {
+    UrlSet { set: UrlSet }
+    Index { index: SitemapIndex }
+}
+
+/// Parse a Sitemap XML string, auto-detecting `<urlset>` vs `<sitemapindex>`.
+pub fn parse(input: str) -> Sitemap fails { SitemapError } {
+    let bs: [u8] = input
+    parse_bytes(bs)?
+}
+
+/// Parse raw Sitemap XML bytes, auto-detecting `<urlset>` vs `<sitemapindex>`.
+pub fn parse_bytes(input: [u8]) -> Sitemap fails { SitemapError } {
+    let doc: web_feeds.XmlDoc = web_feeds.parse_xml_doc(input, .None) catch {
+        e => fail SitemapError.Xml { at: 0u64, message: "$e" },
+    }
+    let .Some(root_idx) = doc.root_index else {
+        fail SitemapError.EmptyDocument
+    }
+    let root_local: str = doc.elements[root_idx].local.clone()
+    if root_local == "urlset" {
+        .UrlSet { set: parse_urlset_node(doc, root_idx)? }
+    } else if root_local == "sitemapindex" {
+        .Index { index: parse_index_node(doc, root_idx)? }
+    } else {
+        fail SitemapError.InvalidRoot { tag: root_local }
+    }
+}
+
+/// Parse a `<urlset>` XML string directly.
+pub fn parse_urlset(input: str) -> UrlSet fails { SitemapError } {
+    match parse(input)? {
+        .UrlSet { set } => set,
+        .Index { .. } => fail SitemapError.InvalidRoot { tag: "sitemapindex" },
+    }
+}
+
+/// Parse a `<sitemapindex>` XML string directly.
+pub fn parse_index(input: str) -> SitemapIndex fails { SitemapError } {
+    match parse(input)? {
+        .Index { index } => index,
+        .UrlSet { .. } => fail SitemapError.InvalidRoot { tag: "urlset" },
+    }
+}
+
+priv fn is_sitemap_ns(ns: str) -> bool {
+    ns.is_empty() || ns == NS_SITEMAP_09 || ns == NS_SITEMAP_084
+}
+
+priv fn is_image_elem(ns: str, prefix: str) -> bool {
+    ns == NS_IMAGE_11 || ns == NS_IMAGE_10 || std.text.eq_ignore_ascii_case(prefix, "image")
+}
+
+priv fn is_news_elem(ns: str, prefix: str) -> bool {
+    ns == NS_NEWS_09 || std.text.eq_ignore_ascii_case(prefix, "news")
+}
+
+priv fn is_xhtml_elem(ns: str, prefix: str) -> bool {
+    ns == NS_XHTML || std.text.eq_ignore_ascii_case(prefix, "xhtml")
+}
+
+priv fn parse_urlset_node(doc: web_feeds.XmlDoc, root_idx: u64) -> UrlSet fails { SitemapError } {
+    let urls: Vec<UrlEntry> = []
+    for child_idx in doc.child_elements(root_idx) {
+        let el: view web_feeds.XmlElement = doc.elements[child_idx]
+        if el.local == "url" && is_sitemap_ns(el.namespace_uri) {
+            urls.push(parse_url_entry(doc, child_idx)?)
+        }
+    }
+    UrlSet { urls }
+}
+
+priv fn parse_url_entry(doc: web_feeds.XmlDoc, idx: u64) -> UrlEntry fails { SitemapError } {
+    let loc: Option<str> = .None
+    let lastmod: Option<str> = .None
+    let lastmod_datetime: Option<web_feeds.DateTime> = .None
+    let changefreq: Option<ChangeFreq> = .None
+    let priority: Option<f64> = .None
+    let images: Vec<ImageEntry> = []
+    let news: Option<NewsEntry> = .None
+    let alternates: Vec<AlternateLink> = []
+
+    for cidx in doc.child_elements(idx) {
+        let ns: str = doc.elements[cidx].namespace_uri.clone()
+        let pref: str = doc.elements[cidx].prefix.clone()
+        let local: str = doc.elements[cidx].local.clone()
+
+        if is_image_elem(ns, pref) && local == "image" {
+            if parse_image_entry(doc, cidx) is .Some(img) {
+                images.push(img)
+            }
+        } else if is_news_elem(ns, pref) && local == "news" {
+            if parse_news_entry(doc, cidx) is .Some(ne) {
+                news = .Some(ne)
+            }
+        } else if is_xhtml_elem(ns, pref) && local == "link" {
+            if parse_xhtml_link(doc.elements[cidx]) is .Some(alt) {
+                alternates.push(alt)
+            }
+        } else if is_sitemap_ns(ns) {
+            if local == "loc" {
+                loc = doc.trimmed_text(cidx)
+            } else if local == "lastmod" {
+                if doc.trimmed_text(cidx) is .Some(lm) {
+                    lastmod_datetime = web_feeds.parse_w3c_datetime(lm)
+                    lastmod = .Some(lm)
+                }
+            } else if local == "changefreq" {
+                if doc.trimmed_text(cidx) is .Some(raw_cf) {
+                    let .Some(cf) = ChangeFreq.parse(raw_cf) else {
+                        fail SitemapError.InvalidChangeFreq { value: raw_cf }
+                    }
+                    changefreq = .Some(cf)
+                }
+            } else if local == "priority" {
+                if doc.trimmed_text(cidx) is .Some(raw_p) {
+                    let p: f64 = std.num.parse_f64(raw_p) catch {
+                        std.Malformed { .. } => fail SitemapError.InvalidPriority { value: raw_p },
+                    }
+                    if !std.f64.is_finite(p) || p < 0.0 || p > 1.0 {
+                        fail SitemapError.InvalidPriority { value: raw_p }
+                    }
+                    priority = .Some(p)
+                }
+            }
+        }
+    }
+
+    let .Some(loc_str) = loc else {
+        fail SitemapError.MissingField { element: "url", field: "loc" }
+    }
+
+    UrlEntry {
+        loc: loc_str,
+        lastmod,
+        lastmod_datetime,
+        changefreq,
+        priority,
+        images,
+        news,
+        alternates,
+    }
+}
+
+priv fn parse_image_entry(doc: web_feeds.XmlDoc, idx: u64) -> Option<ImageEntry> {
+    let loc: Option<str> = .None
+    let caption: Option<str> = .None
+    let geo_location: Option<str> = .None
+    let title: Option<str> = .None
+    let license: Option<str> = .None
+
+    for cidx in doc.child_elements(idx) {
+        let local: str = doc.elements[cidx].local.clone()
+        if local == "loc" { loc = doc.trimmed_text(cidx) }
+        else if local == "caption" { caption = doc.trimmed_text(cidx) }
+        else if local == "geo_location" { geo_location = doc.trimmed_text(cidx) }
+        else if local == "title" { title = doc.trimmed_text(cidx) }
+        else if local == "license" { license = doc.trimmed_text(cidx) }
+    }
+
+    let .Some(loc_str) = loc else { return .None }
+    .Some(ImageEntry { loc: loc_str, caption, geo_location, title, license })
+}
+
+priv fn parse_news_entry(doc: web_feeds.XmlDoc, idx: u64) -> Option<NewsEntry> {
+    let pub_name: str = ""
+    let pub_lang: str = ""
+    let pub_date: Option<str> = .None
+    let pub_dt: Option<web_feeds.DateTime> = .None
+    let title: str = ""
+    let keywords: Vec<str> = []
+    let genres: Vec<str> = []
+    let stock_tickers: Vec<str> = []
+
+    for cidx in doc.child_elements(idx) {
+        let local: str = doc.elements[cidx].local.clone()
+        if local == "publication" {
+            for pidx in doc.child_elements(cidx) {
+                let plocal: str = doc.elements[pidx].local.clone()
+                if plocal == "name" {
+                    if doc.trimmed_text(pidx) is .Some(v) { pub_name = v }
+                } else if plocal == "language" {
+                    if doc.trimmed_text(pidx) is .Some(v) { pub_lang = v }
+                }
+            }
+        } else if local == "publication_date" {
+            if doc.trimmed_text(cidx) is .Some(d) {
+                pub_dt = web_feeds.parse_w3c_datetime(d)
+                pub_date = .Some(d)
+            }
+        } else if local == "title" {
+            if doc.trimmed_text(cidx) is .Some(t) { title = t }
+        } else if local == "keywords" {
+            if doc.trimmed_text(cidx) is .Some(raw) {
+                keywords = split_csv_trimmed(raw)
+            }
+        } else if local == "genres" {
+            if doc.trimmed_text(cidx) is .Some(raw) {
+                genres = split_csv_trimmed(raw)
+            }
+        } else if local == "stock_tickers" {
+            if doc.trimmed_text(cidx) is .Some(raw) {
+                stock_tickers = split_csv_trimmed(raw)
+            }
+        }
+    }
+
+    if title.is_empty() && pub_name.is_empty() { return .None }
+    .Some(NewsEntry {
+        publication: NewsPublication { name: pub_name, language: pub_lang },
+        publication_date: pub_date,
+        publication_datetime: pub_dt,
+        title,
+        keywords,
+        genres,
+        stock_tickers,
+    })
+}
+
+priv fn parse_xhtml_link(el: web_feeds.XmlElement) -> Option<AlternateLink> {
+    let href: Option<str> = .None
+    let hreflang: Option<str> = .None
+    let rel: str = "alternate"
+
+    for a in el.attrs {
+        if a.local == "href" { href = .Some(a.value.clone()) }
+        else if a.local == "hreflang" { hreflang = .Some(a.value.clone()) }
+        else if a.local == "rel" { rel = a.value.clone() }
+    }
+
+    let .Some(h) = href else { return .None }
+    let .Some(hl) = hreflang else { return .None }
+    .Some(AlternateLink { rel, hreflang: hl, href: h })
+}
+
+priv fn parse_index_node(doc: web_feeds.XmlDoc, root_idx: u64) -> SitemapIndex fails { SitemapError } {
+    let sitemaps: Vec<SitemapEntry> = []
+    for child_idx in doc.child_elements(root_idx) {
+        let el: view web_feeds.XmlElement = doc.elements[child_idx]
+        if el.local == "sitemap" && is_sitemap_ns(el.namespace_uri) {
+            let loc: Option<str> = .None
+            let lastmod: Option<str> = .None
+            let lastmod_datetime: Option<web_feeds.DateTime> = .None
+            for cidx in doc.child_elements(child_idx) {
+                let cel: view web_feeds.XmlElement = doc.elements[cidx]
+                if is_sitemap_ns(cel.namespace_uri) {
+                    if cel.local == "loc" {
+                        loc = doc.trimmed_text(cidx)
+                    } else if cel.local == "lastmod" {
+                        if doc.trimmed_text(cidx) is .Some(lm) {
+                            lastmod_datetime = web_feeds.parse_w3c_datetime(lm)
+                            lastmod = .Some(lm)
+                        }
+                    }
+                }
+            }
+            let .Some(loc_str) = loc else {
+                fail SitemapError.MissingField { element: "sitemap", field: "loc" }
+            }
+            sitemaps.push(SitemapEntry { loc: loc_str, lastmod, lastmod_datetime })
+        }
+    }
+    SitemapIndex { sitemaps }
+}
+
+priv fn split_csv_trimmed(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        let t: view str = part.trim_view()
+        if !t.is_empty() {
+            out.push(t.to_owned())
+        }
+    }
+    out
+}
+
+/// Serialize a `Sitemap` (`<urlset>` or `<sitemapindex>`) to valid UTF-8 XML.
+pub fn to_xml(s: Sitemap) -> str {
+    match s {
+        .UrlSet { set } => urlset_to_xml(set),
+        .Index { index } => index_to_xml(index),
+    }
+}
+
+/// Serialize a `UrlSet` to valid UTF-8 Sitemap XML, automatically declaring only the
+/// extension namespaces (`image`, `news`, `xhtml`) actually used by its entries.
+pub fn urlset_to_xml(set: UrlSet) -> str {
+    let use_image: bool = false
+    let use_news: bool = false
+    let use_xhtml: bool = false
+    for u in set.urls {
+        if !u.images.is_empty() { use_image = true }
+        if u.news is .Some(_) { use_news = true }
+        if !u.alternates.is_empty() { use_xhtml = true }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<urlset xmlns=\"")
+    out.push_str(NS_SITEMAP_09)
+    out.push_byte('"')
+    if use_image {
+        out.push_str(" xmlns:image=\"")
+        out.push_str(NS_IMAGE_11)
+        out.push_byte('"')
+    }
+    if use_news {
+        out.push_str(" xmlns:news=\"")
+        out.push_str(NS_NEWS_09)
+        out.push_byte('"')
+    }
+    if use_xhtml {
+        out.push_str(" xmlns:xhtml=\"")
+        out.push_str(NS_XHTML)
+        out.push_byte('"')
+    }
+    out.push_str(">\n")
+
+    for u in set.urls {
+        out.push_str("  <url>\n")
+        push_tag_text(mut out, "    ", "loc", u.loc)
+        if u.lastmod is .Some(lm) {
+            push_tag_text(mut out, "    ", "lastmod", lm)
+        } else if u.lastmod_datetime is .Some(dt) {
+            push_tag_text(mut out, "    ", "lastmod", dt.format_rfc3339())
+        }
+        if u.changefreq is .Some(cf) {
+            push_tag_text(mut out, "    ", "changefreq", cf.as_str())
+        }
+        if u.priority is .Some(p) {
+            push_tag_text(mut out, "    ", "priority", format_priority(p))
+        }
+        for alt in u.alternates {
+            out.push_str("    <xhtml:link rel=\"")
+            xml.escape_attr(mut out, alt.rel)
+            out.push_str("\" hreflang=\"")
+            xml.escape_attr(mut out, alt.hreflang)
+            out.push_str("\" href=\"")
+            xml.escape_attr(mut out, alt.href)
+            out.push_str("\"/>\n")
+        }
+        for img in u.images {
+            out.push_str("    <image:image>\n")
+            push_tag_text(mut out, "      ", "image:loc", img.loc)
+            if img.caption is .Some(v) { push_tag_text(mut out, "      ", "image:caption", v) }
+            if img.geo_location is .Some(v) { push_tag_text(mut out, "      ", "image:geo_location", v) }
+            if img.title is .Some(v) { push_tag_text(mut out, "      ", "image:title", v) }
+            if img.license is .Some(v) { push_tag_text(mut out, "      ", "image:license", v) }
+            out.push_str("    </image:image>\n")
+        }
+        if u.news is .Some(ne) {
+            out.push_str("    <news:news>\n")
+            out.push_str("      <news:publication>\n")
+            push_tag_text(mut out, "        ", "news:name", ne.publication.name)
+            push_tag_text(mut out, "        ", "news:language", ne.publication.language)
+            out.push_str("      </news:publication>\n")
+            if ne.publication_date is .Some(pd) {
+                push_tag_text(mut out, "      ", "news:publication_date", pd)
+            } else if ne.publication_datetime is .Some(dt) {
+                push_tag_text(mut out, "      ", "news:publication_date", dt.format_rfc3339())
+            }
+            push_tag_text(mut out, "      ", "news:title", ne.title)
+            if !ne.keywords.is_empty() {
+                push_tag_text(mut out, "      ", "news:keywords", std.text.join(ne.keywords, ", "))
+            }
+            if !ne.genres.is_empty() {
+                push_tag_text(mut out, "      ", "news:genres", std.text.join(ne.genres, ", "))
+            }
+            if !ne.stock_tickers.is_empty() {
+                push_tag_text(mut out, "      ", "news:stock_tickers", std.text.join(ne.stock_tickers, ", "))
+            }
+            out.push_str("    </news:news>\n")
+        }
+        out.push_str("  </url>\n")
+    }
+
+    out.push_str("</urlset>\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Serialize a `SitemapIndex` to valid UTF-8 Sitemap Index XML.
+pub fn index_to_xml(index: SitemapIndex) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<sitemapindex xmlns=\"")
+    out.push_str(NS_SITEMAP_09)
+    out.push_str("\">\n")
+
+    for sm in index.sitemaps {
+        out.push_str("  <sitemap>\n")
+        push_tag_text(mut out, "    ", "loc", sm.loc)
+        if sm.lastmod is .Some(lm) {
+            push_tag_text(mut out, "    ", "lastmod", lm)
+        } else if sm.lastmod_datetime is .Some(dt) {
+            push_tag_text(mut out, "    ", "lastmod", dt.format_rfc3339())
+        }
+        out.push_str("  </sitemap>\n")
+    }
+
+    out.push_str("</sitemapindex>\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_tag_text(mut out: std.bytes.Bytes, indent: str, tag: str, value: str) {
+    out.push_str(indent)
+    out.push_byte('<')
+    out.push_str(tag)
+    out.push_byte('>')
+    xml.escape_text(mut out, value)
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_str(">\n")
+}
+
+/// Format a priority in `[0.0, 1.0]` cleanly (e.g. `0.0`, `0.5`, `0.85`, `1.0`) without binary
+/// floating-point representation artifacts.
+priv fn format_priority(p: f64) -> str {
+    let clamped: f64 = if !std.f64.is_finite(p) || p < 0.0 {
+        0.0
+    } else if p > 1.0 {
+        1.0
+    } else {
+        p
+    }
+    let scaled: u64 = (clamped * 10000.0 + 0.5).to_u64()
+    if scaled >= 10000u64 { return "1.0" }
+    let frac: u64 = scaled % 10000u64
+    let digits: [u8; 4] = [
+        ((frac / 1000u64) + 48u64).to_u8(),
+        (((frac / 100u64) % 10u64) + 48u64).to_u8(),
+        (((frac / 10u64) % 10u64) + 48u64).to_u8(),
+        ((frac % 10u64) + 48u64).to_u8(),
+    ]
+    let len: u64 = 4u64
+    while len > 1u64 && digits[len - 1u64] == '0' {
+        len -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6)
+    out.push_str("0.")
+    out.push_bytes(digits[0..len])
+    std.bytes.Bytes.into_str_lossy(move out)
+}

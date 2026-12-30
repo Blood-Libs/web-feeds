@@ -1,0 +1,1081 @@
+/// Unified syndication feed parser supporting auto-detection of RSS 0.9x, RSS 1.0 (RDF),
+/// RSS 2.0, Atom 0.3, Atom 1.0 (including standalone `<entry>`), and JSON Feed 1.0/1.1.
+namespace web_feeds.feed
+
+priv const NS_ATOM_10: str = "http://www.w3.org/2005/Atom"
+priv const NS_ATOM_03: str = "http://purl.org/atom/ns#"
+priv const NS_RSS_10: str = "http://purl.org/rss/1.0/"
+priv const NS_CONTENT: str = "http://purl.org/rss/1.0/modules/content/"
+priv const NS_DC: str = "http://purl.org/dc/elements/1.1/"
+priv const NS_WFW: str = "http://wellformedweb.org/CommentAPI/"
+
+/// Parse a UTF-8 feed string (RSS 0.9x/1.0/2.0, Atom 0.3/1.0, or JSON Feed 1.0/1.1)
+/// with automatic format detection.
+pub fn parse(input: str) -> Feed fails { FeedError } {
+    let bs: [u8] = input
+    parse_with_options(bs, ParseOptions.standard())?
+}
+
+/// Parse raw feed bytes (UTF-8, or ISO-8859-1 / Windows-1252 when declared in XML prolog)
+/// with automatic format detection.
+pub fn parse_bytes(input: [u8]) -> Feed fails { FeedError } {
+    parse_with_options(input, ParseOptions.standard())?
+}
+
+/// Parse raw feed bytes with explicit `ParseOptions` (such as a `base_uri` for resolving
+/// relative links and `xml:base` attributes).
+pub fn parse_with_options(input: [u8], opts: ParseOptions) -> Feed fails { FeedError } {
+    let first: u8 = detect_first_sig_byte(input)
+    let feed: Feed = if first == '<' {
+        parse_xml_feed(input, opts.base_uri)?
+    } else if first == '{' {
+        parse_json_feed(input)?
+    } else {
+        fail FeedError.NoFeedRoot
+    }
+    assign_missing_ids(mut feed, opts.base_uri)
+    feed
+}
+
+/// Skip optional UTF-8 BOM and whitespace to inspect the first structural byte (`'<'` or `'{'`).
+priv fn detect_first_sig_byte(raw: [u8]) -> u8 {
+    let i: u64 = if raw.len >= 3u64 && raw[0] == 0xEFu8 && raw[1] == 0xBBu8 && raw[2] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == '<' || b == '{' { return b }
+        if !std.text.is_ascii_space(b) { return b }
+        i += 1u64
+    }
+    0u8
+}
+
+priv fn assign_missing_ids(mut feed: Feed, base_uri: Option<str>) {
+    if feed.id.is_empty() {
+        feed.id = generate_deterministic_id(feed.links, feed.title, base_uri, "feed")
+    }
+    for i in 0u64..feed.entries.len() {
+        if feed.entries[i].id.is_empty() {
+            let tag: str = "entry:"
+            std.text.push_u64(mut tag, i)
+            feed.entries[i].id = generate_deterministic_id(
+                feed.entries[i].links,
+                feed.entries[i].title,
+                base_uri,
+                tag,
+            )
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// XML dispatch (Atom 0.3/1.0, RSS 0.9x/1.0/2.0)
+// -----------------------------------------------------------------------------
+
+priv fn parse_xml_feed(input: [u8], base_uri: Option<str>) -> Feed fails { FeedError } {
+    let doc: web_feeds.XmlDoc = web_feeds.parse_xml_doc(input, base_uri) catch {
+        web_feeds.XmlDocError.InvalidBaseUri { uri, .. } => fail FeedError.InvalidBaseUri { uri },
+        web_feeds.XmlDocError.DepthExceeded { at, limit } => fail FeedError.DepthExceeded { at, limit },
+        e => fail FeedError.Xml { at: 0u64, message: "$e" },
+    }
+    let .Some(root_idx) = doc.root_index else {
+        fail FeedError.NoFeedRoot
+    }
+    let root_local: str = doc.elements[root_idx].local.clone()
+    let root_ns: str = doc.elements[root_idx].namespace_uri.clone()
+    let version: Option<str> = if doc.elements[root_idx].attr("version") is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+
+    if root_local == "feed" {
+        let is_atom03: bool = root_ns == NS_ATOM_03 || version == .Some("0.3")
+        return parse_atom_feed(doc, root_idx, is_atom03)?
+    }
+    if root_local == "entry" {
+        let is_atom03: bool = root_ns == NS_ATOM_03 || version == .Some("0.3")
+        return parse_atom_standalone_entry(doc, root_idx, is_atom03)?
+    }
+    if root_local == "rss" {
+        let is_rss0: bool = match version {
+            .Some(v) => v == "0.9" || v == "0.90" || v == "0.91" || v == "0.92" || v == "0.93" || v == "0.94",
+            .None => false,
+        }
+        return parse_rss2_or_0(doc, root_idx, is_rss0)?
+    }
+    if root_local == "RDF" {
+        return parse_rss1(doc, root_idx)
+    }
+
+    fail FeedError.NoFeedRoot
+}
+
+priv fn is_atom_elem(el: web_feeds.XmlElement, default_atom: bool) -> bool {
+    el.namespace_uri == NS_ATOM_10
+        || el.namespace_uri == NS_ATOM_03
+        || std.text.eq_ignore_ascii_case(el.prefix, "atom")
+        || (default_atom && el.namespace_uri.is_empty() && el.prefix.is_empty())
+}
+
+priv fn is_rss_elem(el: web_feeds.XmlElement) -> bool {
+    el.namespace_uri == NS_RSS_10 || (el.namespace_uri.is_empty() && el.prefix.is_empty())
+}
+
+priv fn is_dc_elem(el: web_feeds.XmlElement) -> bool {
+    el.namespace_uri == NS_DC || std.text.eq_ignore_ascii_case(el.prefix, "dc")
+}
+
+priv fn is_content_elem(el: web_feeds.XmlElement) -> bool {
+    el.namespace_uri == NS_CONTENT || std.text.eq_ignore_ascii_case(el.prefix, "content")
+}
+
+priv fn is_wfw_elem(el: web_feeds.XmlElement) -> bool {
+    el.namespace_uri == NS_WFW || std.text.eq_ignore_ascii_case(el.prefix, "wfw")
+}
+
+// -----------------------------------------------------------------------------
+// Atom 0.3 & 1.0 parser
+// -----------------------------------------------------------------------------
+
+priv fn parse_atom_feed(doc: web_feeds.XmlDoc, root_idx: u64, is_atom03: bool) -> Feed fails { FeedError } {
+    let feed: Feed = Feed.new(if is_atom03 { .Atom03 } else { .Atom })
+    feed.language = doc.elements[root_idx].xml_lang.clone()
+
+    for cidx in doc.child_elements(root_idx) {
+        let el: view web_feeds.XmlElement = doc.elements[cidx]
+        if is_atom_elem(el, true) {
+            let local: str = el.local.clone()
+            if local == "id" {
+                if doc.trimmed_text(cidx) is .Some(id) { feed.id = id }
+            } else if local == "title" {
+                feed.title = parse_atom_text(doc, cidx)?
+            } else if local == "updated" || local == "modified" {
+                if doc.trimmed_text(cidx) is .Some(t) {
+                    if feed.updated is .None {
+                        feed.updated = web_feeds.parse_timestamp(t)
+                    }
+                }
+            } else if local == "published" || local == "issued" || local == "created" {
+                if doc.trimmed_text(cidx) is .Some(t) {
+                    if feed.published is .None {
+                        feed.published = web_feeds.parse_timestamp(t)
+                    }
+                }
+            } else if local == "author" {
+                if parse_atom_person(doc, cidx, "author") is .Some(p) {
+                    feed.authors.push(p)
+                }
+            } else if local == "contributor" {
+                if parse_atom_person(doc, cidx, "contributor") is .Some(p) {
+                    feed.contributors.push(p)
+                }
+            } else if local == "link" {
+                if parse_atom_link(doc.elements[cidx]) is .Some(l) {
+                    feed.links.push(l)
+                }
+            } else if local == "category" {
+                if parse_atom_category(doc.elements[cidx]) is .Some(c) {
+                    feed.categories.push(c)
+                }
+            } else if local == "generator" {
+                feed.generator = parse_atom_generator(doc, cidx)
+            } else if local == "icon" {
+                feed.icon = parse_atom_image(doc, cidx)
+            } else if local == "logo" {
+                feed.logo = parse_atom_image(doc, cidx)
+            } else if local == "rights" || local == "copyright" {
+                feed.rights = parse_atom_text(doc, cidx)?
+            } else if local == "subtitle" || local == "tagline" {
+                feed.description = parse_atom_text(doc, cidx)?
+            } else if local == "entry" {
+                feed.entries.push(parse_atom_entry(doc, cidx)?)
+            }
+        }
+    }
+
+    feed
+}
+
+priv fn parse_atom_standalone_entry(
+    doc: web_feeds.XmlDoc,
+    root_idx: u64,
+    is_atom03: bool,
+) -> Feed fails { FeedError } {
+    let feed: Feed = Feed.new(if is_atom03 { .Atom03 } else { .Atom })
+    feed.entries.push(parse_atom_entry(doc, root_idx)?)
+    feed
+}
+
+priv fn parse_atom_entry(doc: web_feeds.XmlDoc, idx: u64) -> Entry fails { FeedError } {
+    let entry: Entry = Entry.empty()
+    entry.language = doc.elements[idx].xml_lang.clone()
+    entry.base = doc.elements[idx].xml_base.clone()
+    let media_scope: MediaScope = media_scope_empty()
+
+    for cidx in doc.child_elements(idx) {
+        let el: view web_feeds.XmlElement = doc.elements[cidx]
+        if is_mediarss_elem(el) {
+            handle_mediarss_element(doc, cidx, mut media_scope, 1u64)?
+        } else if is_wfw_elem(el) {
+            let local: str = el.local.clone()
+            if local == "commentRss" || local == "commentRSS" {
+                if doc.trimmed_text(cidx) is .Some(href) {
+                    let link: Link = Link.new(href, doc.elements[cidx].xml_base.clone())
+                    link.target = .Some(.CommentsFeed)
+                    entry.links.push(link)
+                }
+            }
+        } else if is_dc_elem(el) {
+            let local: str = el.local.clone()
+            if local == "creator" {
+                if doc.trimmed_text(cidx) is .Some(raw) {
+                    let p: Person = Person.parse(raw)
+                    p.role = .Some("creator")
+                    entry.authors.push(p)
+                }
+            } else if local == "date" {
+                if entry.published is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) {
+                        entry.published = web_feeds.parse_timestamp(t)
+                    }
+                }
+            }
+        } else if is_atom_elem(el, true) {
+            let local: str = el.local.clone()
+            if local == "id" {
+                if doc.trimmed_text(cidx) is .Some(id) { entry.id = id }
+            } else if local == "title" {
+                entry.title = parse_atom_text(doc, cidx)?
+            } else if local == "updated" || local == "modified" {
+                if doc.trimmed_text(cidx) is .Some(t) {
+                    entry.updated = web_feeds.parse_timestamp(t)
+                }
+            } else if local == "published" || local == "issued" || local == "created" || local == "pubDate" {
+                if doc.trimmed_text(cidx) is .Some(t) {
+                    if entry.published is .None {
+                        entry.published = web_feeds.parse_timestamp(t)
+                    }
+                }
+            } else if local == "author" {
+                if parse_atom_person(doc, cidx, "author") is .Some(p) {
+                    entry.authors.push(p)
+                }
+            } else if local == "contributor" {
+                if parse_atom_person(doc, cidx, "contributor") is .Some(p) {
+                    entry.contributors.push(p)
+                }
+            } else if local == "content" {
+                if doc.elements[cidx].xml_base is .Some(b) { entry.base = .Some(b.clone()) }
+                if doc.elements[cidx].xml_lang is .Some(l) { entry.language = .Some(l.clone()) }
+                entry.content = parse_atom_content(doc, cidx)?
+            } else if local == "link" {
+                if parse_atom_link(doc.elements[cidx]) is .Some(l) {
+                    entry.links.push(l)
+                }
+            } else if local == "summary" {
+                entry.summary = parse_atom_text(doc, cidx)?
+            } else if local == "category" {
+                if parse_atom_category(doc.elements[cidx]) is .Some(c) {
+                    entry.categories.push(c)
+                }
+            } else if local == "rights" || local == "copyright" {
+                entry.rights = parse_atom_text(doc, cidx)?
+            } else if local == "source" {
+                for sidx in doc.child_elements(cidx) {
+                    if doc.elements[sidx].local == "id" {
+                        entry.source = doc.trimmed_text(sidx)
+                    }
+                }
+            }
+        }
+    }
+
+    emit_media_scope(media_scope, mut entry)
+    entry
+}
+
+priv fn parse_atom_link(el: web_feeds.XmlElement) -> Option<Link> {
+    let .Some(href_v) = el.attr("href") else { return .None }
+    let link: Link = Link.new(href_v.to_owned(), el.xml_base)
+    for a in el.attrs {
+        if a.local == "rel" { link.rel = .Some(a.value.clone()) }
+        else if a.local == "type" { link.media_type = .Some(a.value.clone()) }
+        else if a.local == "hreflang" { link.href_lang = .Some(a.value.clone()) }
+        else if a.local == "title" { link.title = .Some(a.value.clone()) }
+        else if a.local == "length" { link.length = parse_u64_opt(a.value) }
+    }
+    if link.rel is .None {
+        link.rel = .Some("alternate")
+    }
+    .Some(link)
+}
+
+priv fn parse_atom_category(el: web_feeds.XmlElement) -> Option<Category> {
+    let .Some(term_v) = el.attr("term") else { return .None }
+    let cat: Category = Category.new(term_v.to_owned())
+    for a in el.attrs {
+        if a.local == "scheme" { cat.scheme = .Some(a.value.clone()) }
+        else if a.local == "label" { cat.label = .Some(a.value.clone()) }
+    }
+    .Some(cat)
+}
+
+priv fn parse_atom_generator(doc: web_feeds.XmlDoc, idx: u64) -> Option<Generator> {
+    let .Some(content) = doc.trimmed_text(idx) else { return .None }
+    let gen: Generator = Generator.new(content)
+    for a in doc.elements[idx].attrs {
+        if a.local == "uri" || a.local == "url" { gen.uri = .Some(a.value.clone()) }
+        else if a.local == "version" { gen.version = .Some(a.value.clone()) }
+    }
+    .Some(gen)
+}
+
+priv fn parse_atom_image(doc: web_feeds.XmlDoc, idx: u64) -> Option<Image> {
+    let .Some(raw_uri) = doc.trimmed_text(idx) else { return .None }
+    let resolved: str = resolve_uri(raw_uri, doc.elements[idx].xml_base.clone())
+    .Some(Image.new(move resolved))
+}
+
+priv fn parse_atom_person(doc: web_feeds.XmlDoc, idx: u64, role: str) -> Option<Person> {
+    let name: Option<str> = .None
+    let uri: Option<str> = .None
+    let email: Option<str> = .None
+    for cidx in doc.child_elements(idx) {
+        let local: str = doc.elements[cidx].local.clone()
+        if local == "name" { name = doc.trimmed_text(cidx) }
+        else if local == "uri" || local == "url" { uri = doc.trimmed_text(cidx) }
+        else if local == "email" { email = doc.trimmed_text(cidx) }
+    }
+    if name is .Some(_) || email is .Some(_) {
+        .Some(Person { name, uri, email, role: .Some(role.clone()) })
+    } else {
+        .None
+    }
+}
+
+priv fn parse_atom_text(doc: web_feeds.XmlDoc, idx: u64) -> Option<Text> fails { FeedError } {
+    let type_attr: str = if doc.elements[idx].attr("type") is .Some(v) {
+        v.to_owned()
+    } else {
+        "text"
+    }
+    let pos: u64 = doc.elements[idx].byte_pos
+    let raw: str = doc.inner_content(idx, false)
+    if raw.trim_view().is_empty() { return .None }
+    let unescaped: str = maybe_unescape_html(raw)
+
+    if type_attr == "text" || type_attr == "text/plain" {
+        .Some(Text.plain(unescaped))
+    } else if type_attr == "html" || type_attr == "text/html" {
+        .Some(Text.html(unescaped))
+    } else if type_attr == "xhtml" || type_attr == "application/xhtml+xml" {
+        .Some(Text.xhtml(unwrap_xhtml_div(unescaped)))
+    } else {
+        fail FeedError.UnknownMimeType { at: pos, mime: type_attr }
+    }
+}
+
+priv fn parse_atom_content(doc: web_feeds.XmlDoc, idx: u64) -> Option<Content> fails { FeedError } {
+    let content: Content = Content.empty()
+    let raw_type: Option<str> = if doc.elements[idx].attr("type") is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    let base: Option<str> = doc.elements[idx].xml_base.clone()
+
+    if doc.elements[idx].attr("src") is .Some(src_v) {
+        let mime: str = match raw_type {
+            .Some(ct) => ct.clone(),
+            .None => "text/html",
+        }
+        content.content_type = mime
+        let link: Link = Link.new(src_v.to_owned(), base)
+        link.media_type = raw_type.clone()
+        content.src = .Some(link)
+    }
+
+    let ct: str = match raw_type {
+        .Some(v) => v,
+        .None => "text/plain",
+    }
+
+    if ct == "text" || ct == "html" || ct.starts_with("text/") {
+        let body: str = doc.inner_content(idx, true)
+        if !body.trim_view().is_empty() {
+            let unescaped: str = maybe_unescape_html(body)
+            let mime: str = if ct == "html" { "text/html" } else if ct == "text" { "text/plain" } else { ct }
+            content.body = .Some(unescaped.trim())
+            content.content_type = mime
+        }
+    } else if ct == "xhtml" || ct.ends_with("+xml") || ct.ends_with("/xml") {
+        let body: str = doc.inner_content(idx, true)
+        if !body.trim_view().is_empty() {
+            if ct == "xhtml" || ct == "application/xhtml+xml" {
+                content.content_type = "application/xhtml+xml"
+                content.body = .Some(unwrap_xhtml_div(body).trim())
+            } else {
+                content.content_type = ct
+                content.body = .Some(body.trim())
+            }
+        }
+    } else {
+        // Other MIME types (e.g. base64-encoded binary payloads)
+        if !ct.contains("/") {
+            fail FeedError.UnknownMimeType { at: doc.elements[idx].byte_pos, mime: ct }
+        }
+        if doc.trimmed_text(idx) is .Some(body) {
+            content.body = .Some(body)
+            content.content_type = ct
+        }
+    }
+
+    if content.body is .None && content.src is .None { .None } else { .Some(content) }
+}
+
+priv fn maybe_unescape_html(s: str) -> str {
+    if s.contains("&lt;") {
+        let bs: [u8] = s
+        xml.decode(bs)
+    } else {
+        s
+    }
+}
+
+/// Strip a single outer `<div ...>...</div>` wrapper from Atom XHTML content per RFC 4287 §3.1.1.3.
+priv fn unwrap_xhtml_div(content: str) -> str {
+    let trimmed: view str = content.trim_view()
+    if !trimmed.starts_with("<div") { return content.clone() }
+    let gt_pos: u64 = trimmed.find(">") catch { NotFound {} => return content.clone() }
+    let after: view str = trimmed[gt_pos + 1u64..trimmed.len()]
+    let inner: str = after.strip_suffix("</div>") catch { NotFound {} => after.to_owned() }
+    inner
+}
+
+// -----------------------------------------------------------------------------
+// RSS 0.9x & RSS 2.0 parser
+// -----------------------------------------------------------------------------
+
+priv fn parse_rss2_or_0(doc: web_feeds.XmlDoc, root_idx: u64, is_rss0: bool) -> Feed fails { FeedError } {
+    let channel_idx_opt: Option<u64> = for cidx in doc.child_elements(root_idx) {
+        if doc.elements[cidx].local == "channel" { break .Some(cidx) }
+    } else {
+        .None
+    }
+    let .Some(channel_idx) = channel_idx_opt else {
+        fail FeedError.NoFeedRoot
+    }
+
+    let feed: Feed = Feed.new(if is_rss0 { .Rss0 } else { .Rss2 })
+
+    for cidx in doc.child_elements(channel_idx) {
+        let el: view web_feeds.XmlElement = doc.elements[cidx]
+        if is_itunes_elem(el) {
+            handle_itunes_channel_element(doc, cidx, mut feed)
+        } else if is_atom_elem(el, false) {
+            let local: str = el.local.clone()
+            if local == "link" {
+                if parse_atom_link(doc.elements[cidx]) is .Some(l) { feed.links.push(l) }
+            } else if local == "updated" {
+                if feed.updated is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { feed.updated = web_feeds.parse_timestamp(t) }
+                }
+            }
+        } else if is_dc_elem(el) {
+            let local: str = el.local.clone()
+            if local == "date" {
+                if feed.published is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { feed.published = web_feeds.parse_timestamp(t) }
+                }
+            } else if local == "creator" {
+                if doc.trimmed_text(cidx) is .Some(raw) {
+                    let p: Person = Person.parse(raw)
+                    p.role = .Some("creator")
+                    feed.authors.push(p)
+                }
+            } else if local == "language" {
+                if feed.language is .None {
+                    if doc.trimmed_text(cidx) is .Some(l) { feed.language = .Some(std.text.ascii_lower_str(l)) }
+                }
+            } else if local == "rights" {
+                if feed.rights is .None {
+                    if doc.trimmed_text(cidx) is .Some(r) { feed.rights = .Some(Text.plain(r)) }
+                }
+            }
+        } else if is_rss_elem(el) {
+            let local: str = el.local.clone()
+            if local == "title" {
+                if doc.trimmed_text(cidx) is .Some(t) { feed.title = .Some(Text.plain(t)) }
+            } else if local == "link" {
+                if doc.trimmed_text(cidx) is .Some(href) {
+                    feed.links.push(Link.new(href, doc.elements[cidx].xml_base.clone()))
+                }
+            } else if local == "description" {
+                if doc.trimmed_text(cidx) is .Some(t) { feed.description = .Some(Text.plain(t)) }
+            } else if local == "language" {
+                if doc.trimmed_text(cidx) is .Some(l) { feed.language = .Some(std.text.ascii_lower_str(l)) }
+            } else if local == "copyright" {
+                if doc.trimmed_text(cidx) is .Some(t) { feed.rights = .Some(Text.plain(t)) }
+            } else if local == "managingEditor" {
+                if doc.trimmed_text(cidx) is .Some(raw) {
+                    let p: Person = Person.parse(raw)
+                    p.role = .Some("managingEditor")
+                    feed.contributors.push(p)
+                }
+            } else if local == "webMaster" {
+                if doc.trimmed_text(cidx) is .Some(raw) {
+                    let p: Person = Person.parse(raw)
+                    p.role = .Some("webMaster")
+                    feed.contributors.push(p)
+                }
+            } else if local == "pubDate" {
+                if feed.published is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { feed.published = web_feeds.parse_timestamp(t) }
+                }
+            } else if local == "lastBuildDate" || local == "updated" {
+                if feed.updated is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { feed.updated = web_feeds.parse_timestamp(t) }
+                }
+            } else if local == "category" {
+                if parse_rss_category(doc, cidx) is .Some(cat) { feed.categories.push(cat) }
+            } else if local == "generator" {
+                feed.generator = parse_rss_generator(doc, cidx)
+            } else if local == "ttl" {
+                if doc.trimmed_text(cidx) is .Some(raw) { feed.ttl = parse_u32_opt(raw) }
+            } else if local == "image" {
+                if parse_rss_image(doc, cidx) is .Some(img) { feed.logo = .Some(img) }
+            } else if local == "item" {
+                feed.entries.push(parse_rss2_item(doc, cidx)?)
+            }
+        }
+    }
+
+    feed
+}
+
+priv fn parse_rss2_item(doc: web_feeds.XmlDoc, idx: u64) -> Entry fails { FeedError } {
+    let entry: Entry = Entry.empty()
+    let enclosure_mo: MediaObject = media_object_with_source(.Rss)
+    let itunes_mo: MediaObject = media_object_with_source(.Itunes)
+    let media_scope: MediaScope = media_scope_empty()
+
+    for cidx in doc.child_elements(idx) {
+        let el: view web_feeds.XmlElement = doc.elements[cidx]
+        if is_mediarss_elem(el) {
+            handle_mediarss_element(doc, cidx, mut media_scope, 1u64)?
+        } else if is_itunes_elem(el) {
+            handle_itunes_item_element(doc, cidx, mut itunes_mo)
+        } else if is_content_elem(el) {
+            if el.local == "encoded" {
+                if doc.raw_text(cidx) is .Some(raw) {
+                    let trimmed: str = raw.trim()
+                    if !trimmed.is_empty() {
+                        let src: Option<Link> = if doc.elements[cidx].xml_base is .Some(b) {
+                            .Some(Link.new(b, .None))
+                        } else {
+                            .None
+                        }
+                        entry.content = .Some(Content {
+                            body: .Some(trimmed),
+                            content_type: "text/html",
+                            length: .None,
+                            src,
+                        })
+                    }
+                }
+            }
+        } else if is_dc_elem(el) {
+            let local: str = el.local.clone()
+            if local == "creator" {
+                if doc.trimmed_text(cidx) is .Some(raw) {
+                    let p: Person = Person.parse(raw)
+                    p.role = .Some("creator")
+                    entry.authors.push(p)
+                }
+            } else if local == "date" {
+                if entry.published is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { entry.published = web_feeds.parse_timestamp(t) }
+                }
+            } else if local == "subject" {
+                if doc.trimmed_text(cidx) is .Some(term) { entry.categories.push(Category.new(term)) }
+            } else if local == "rights" {
+                if entry.rights is .None {
+                    if doc.trimmed_text(cidx) is .Some(r) { entry.rights = .Some(Text.plain(r)) }
+                }
+            }
+        } else if is_wfw_elem(el) {
+            let local: str = el.local.clone()
+            if local == "commentRss" || local == "commentRSS" {
+                if doc.trimmed_text(cidx) is .Some(href) {
+                    let link: Link = Link.new(href, doc.elements[cidx].xml_base.clone())
+                    link.target = .Some(.CommentsFeed)
+                    entry.links.push(link)
+                }
+            }
+        } else if is_atom_elem(el, false) {
+            let local: str = el.local.clone()
+            if local == "updated" {
+                if entry.updated is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { entry.updated = web_feeds.parse_timestamp(t) }
+                }
+            } else if local == "link" {
+                if parse_atom_link(doc.elements[cidx]) is .Some(l) { entry.links.push(l) }
+            }
+        } else if is_rss_elem(el) {
+            let local: str = el.local.clone()
+            if local == "title" {
+                if doc.trimmed_text(cidx) is .Some(t) { entry.title = .Some(Text.plain(t)) }
+            } else if local == "link" {
+                if doc.trimmed_text(cidx) is .Some(href) {
+                    entry.links.push(Link.new(href, doc.elements[cidx].xml_base.clone()))
+                }
+            } else if local == "description" {
+                if doc.trimmed_text(cidx) is .Some(t) { entry.summary = .Some(Text.html(t)) }
+            } else if local == "author" {
+                if doc.trimmed_text(cidx) is .Some(raw) {
+                    let p: Person = Person.parse(raw)
+                    p.role = .Some("author")
+                    entry.authors.push(p)
+                }
+            } else if local == "category" {
+                if parse_rss_category(doc, cidx) is .Some(cat) { entry.categories.push(cat) }
+            } else if local == "guid" {
+                if doc.trimmed_text(cidx) is .Some(g) { entry.id = g }
+            } else if local == "enclosure" {
+                handle_rss_enclosure(doc, cidx, mut enclosure_mo)
+            } else if local == "pubDate" {
+                if entry.published is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { entry.published = web_feeds.parse_timestamp(t) }
+                }
+            } else if local == "updated" {
+                if entry.updated is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { entry.updated = web_feeds.parse_timestamp(t) }
+                }
+            } else if local == "comments" {
+                if doc.trimmed_text(cidx) is .Some(href) {
+                    let link: Link = Link.new(href, doc.elements[cidx].xml_base.clone())
+                    link.target = .Some(.Comments)
+                    entry.links.push(link)
+                }
+            }
+        }
+    }
+
+    emit_media_scope(media_scope, mut entry)
+    if media_object_is_not_empty(itunes_mo) { entry.media.push(itunes_mo) }
+    if media_object_is_not_empty(enclosure_mo) { entry.media.push(enclosure_mo) }
+    postprocess_media(mut entry.media)
+
+    if entry.updated is .None && entry.published is .Some(pub_dt) {
+        entry.updated = .Some(pub_dt)
+    }
+
+    clean_comment_links(mut entry.links)
+    entry
+}
+
+priv fn parse_rss_category(doc: web_feeds.XmlDoc, idx: u64) -> Option<Category> {
+    let .Some(term) = doc.trimmed_text(idx) else { return .None }
+    let cat: Category = Category.new(term)
+    if doc.elements[idx].attr("domain") is .Some(d) {
+        cat.scheme = .Some(d.to_owned())
+    }
+    .Some(cat)
+}
+
+priv fn parse_rss_generator(doc: web_feeds.XmlDoc, idx: u64) -> Option<Generator> {
+    let .Some(c) = doc.trimmed_text(idx) else { return .None }
+    let gen: Generator = Generator.new(c)
+    if doc.elements[idx].attr("uri") is .Some(u) {
+        gen.uri = .Some(u.to_owned())
+    }
+    .Some(gen)
+}
+
+priv fn parse_rss_image(doc: web_feeds.XmlDoc, idx: u64) -> Option<Image> {
+    let img: Image = Image.new("")
+    let base: Option<str> = doc.elements[idx].xml_base.clone()
+    for cidx in doc.child_elements(idx) {
+        let local: str = doc.elements[cidx].local.clone()
+        if local == "url" {
+            if doc.trimmed_text(cidx) is .Some(u) { img.uri = resolve_uri(u, base) }
+        } else if local == "title" {
+            img.title = doc.trimmed_text(cidx)
+        } else if local == "link" {
+            if doc.trimmed_text(cidx) is .Some(href) { img.link = .Some(Link.new(href, base)) }
+        } else if local == "width" {
+            if doc.trimmed_text(cidx) is .Some(raw) {
+                if parse_u32_opt(raw) is .Some(w) {
+                    if w > 0u32 && w <= 144u32 { img.width = .Some(w) }
+                }
+            }
+        } else if local == "height" {
+            if doc.trimmed_text(cidx) is .Some(raw) {
+                if parse_u32_opt(raw) is .Some(h) {
+                    if h > 0u32 && h <= 400u32 { img.height = .Some(h) }
+                }
+            }
+        } else if local == "description" {
+            img.description = doc.trimmed_text(cidx)
+        }
+    }
+    if img.uri.is_empty() { .None } else { .Some(img) }
+}
+
+/// Drop `LinkTarget.Comments` links whose URL duplicates another non-comment link on the entry.
+priv fn clean_comment_links(mut links: Vec<Link>) {
+    let kept: Vec<Link> = []
+    for link in links {
+        if link.target is .Some(.Comments) {
+            let dup: bool = for other in links {
+                if !(other.target is .Some(.Comments)) && other.href == link.href {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                kept.push(link.clone())
+            }
+        } else {
+            kept.push(link.clone())
+        }
+    }
+    links = kept
+}
+
+// -----------------------------------------------------------------------------
+// RSS 1.0 (RDF) parser
+// -----------------------------------------------------------------------------
+
+priv fn parse_rss1(doc: web_feeds.XmlDoc, root_idx: u64) -> Feed {
+    let feed: Feed = Feed.new(.Rss1)
+    for cidx in doc.child_elements(root_idx) {
+        let local: str = doc.elements[cidx].local.clone()
+        if local == "channel" {
+            for ch_idx in doc.child_elements(cidx) {
+                let el: view web_feeds.XmlElement = doc.elements[ch_idx]
+                if is_dc_elem(el) {
+                    let dl: str = el.local.clone()
+                    if dl == "creator" {
+                        if doc.trimmed_text(ch_idx) is .Some(raw) {
+                            let p: Person = Person.parse(raw)
+                            p.role = .Some("creator")
+                            feed.authors.push(p)
+                        }
+                    } else if dl == "date" {
+                        if doc.trimmed_text(ch_idx) is .Some(t) { feed.published = web_feeds.parse_timestamp(t) }
+                    } else if dl == "language" {
+                        feed.language = doc.trimmed_text(ch_idx)
+                    } else if dl == "rights" {
+                        if doc.trimmed_text(ch_idx) is .Some(t) { feed.rights = .Some(Text.plain(t)) }
+                    }
+                } else if is_rss_elem(el) {
+                    let rl: str = el.local.clone()
+                    if rl == "title" {
+                        if doc.trimmed_text(ch_idx) is .Some(t) { feed.title = .Some(Text.plain(t)) }
+                    } else if rl == "link" {
+                        if doc.trimmed_text(ch_idx) is .Some(href) {
+                            feed.links.push(Link.new(href, doc.elements[ch_idx].xml_base.clone()))
+                        }
+                    } else if rl == "description" {
+                        if doc.trimmed_text(ch_idx) is .Some(t) { feed.description = .Some(Text.plain(t)) }
+                    }
+                }
+            }
+        } else if local == "image" {
+            if parse_rss_image(doc, cidx) is .Some(img) { feed.logo = .Some(img) }
+        } else if local == "item" {
+            if parse_rss1_item(doc, cidx) is .Some(entry) {
+                feed.entries.push(entry)
+            }
+        }
+    }
+    feed
+}
+
+priv fn parse_rss1_item(doc: web_feeds.XmlDoc, idx: u64) -> Option<Entry> {
+    let entry: Entry = Entry.empty()
+    let content_encoded: Option<str> = .None
+
+    for cidx in doc.child_elements(idx) {
+        let el: view web_feeds.XmlElement = doc.elements[cidx]
+        if is_content_elem(el) && el.local == "encoded" {
+            content_encoded = doc.trimmed_text(cidx)
+        } else if is_dc_elem(el) {
+            let dl: str = el.local.clone()
+            if dl == "creator" {
+                if doc.trimmed_text(cidx) is .Some(raw) {
+                    let p: Person = Person.parse(raw)
+                    p.role = .Some("creator")
+                    entry.authors.push(p)
+                }
+            } else if dl == "date" {
+                if doc.trimmed_text(cidx) is .Some(t) { entry.published = web_feeds.parse_timestamp(t) }
+            } else if dl == "description" {
+                if entry.summary is .None {
+                    if doc.trimmed_text(cidx) is .Some(t) { entry.summary = .Some(Text.plain(t)) }
+                }
+            } else if dl == "rights" {
+                if doc.trimmed_text(cidx) is .Some(t) { entry.rights = .Some(Text.plain(t)) }
+            } else if dl == "subject" {
+                if doc.trimmed_text(cidx) is .Some(term) { entry.categories.push(Category.new(term)) }
+            }
+        } else if is_rss_elem(el) {
+            let rl: str = el.local.clone()
+            if rl == "title" {
+                if doc.trimmed_text(cidx) is .Some(t) { entry.title = .Some(Text.plain(t)) }
+            } else if rl == "link" {
+                if doc.trimmed_text(cidx) is .Some(href) {
+                    entry.links.push(Link.new(href, doc.elements[cidx].xml_base.clone()))
+                }
+            } else if rl == "description" {
+                if doc.trimmed_text(cidx) is .Some(t) { entry.summary = .Some(Text.plain(t)) }
+            }
+        }
+    }
+
+    if entry.content is .None {
+        if content_encoded is .Some(body) {
+            entry.content = .Some(Content {
+                body: .Some(body),
+                content_type: "text/html",
+                length: .None,
+                src: .None,
+            })
+        }
+    }
+
+    if !entry.links.is_empty() { .Some(entry) } else { .None }
+}
+
+// -----------------------------------------------------------------------------
+// JSON Feed 1.0 & 1.1 parser
+// -----------------------------------------------------------------------------
+
+priv fn parse_json_feed(input: [u8]) -> Feed fails { FeedError } {
+    let stripped: [u8] = if input.len >= 3u64 && input[0] == 0xEFu8 && input[1] == 0xBBu8 && input[2] == 0xBFu8 {
+        input[3..input.len]
+    } else {
+        input
+    }
+    let root: std.json.Value = std.json.Value.parse_bytes(stripped) catch {
+        e => fail FeedError.Json { at: 0u64, message: "$e" },
+    }
+    if !root.is_object() {
+        fail FeedError.NoFeedRoot
+    }
+
+    let version: str = json_str_field(root, "version") ?? ""
+    if !version.starts_with("https://jsonfeed.org/version/1") {
+        fail FeedError.UnsupportedJsonVersion { version }
+    }
+
+    let feed: Feed = Feed.new(.Json)
+
+    if json_str_field(root, "title") is .Some(t) {
+        feed.title = .Some(Text.plain(t))
+    } else {
+        fail FeedError.Json { at: 0u64, message: "missing required field: title" }
+    }
+    if json_str_field(root, "home_page_url") is .Some(u) {
+        feed.links.push(Link.new(u, .None))
+    }
+    if json_str_field(root, "feed_url") is .Some(u) {
+        feed.links.push(Link.new(u, .None))
+    }
+    if json_str_field(root, "description") is .Some(d) {
+        feed.description = .Some(Text.plain(d))
+    }
+    if json_str_field(root, "icon") is .Some(u) {
+        feed.logo = .Some(Image.new(move u))
+    }
+    if json_str_field(root, "favicon") is .Some(u) {
+        feed.icon = .Some(Image.new(move u))
+    }
+    if json_str_field(root, "language") is .Some(lang) {
+        feed.language = .Some(lang)
+    }
+
+    collect_json_authors(root, mut feed.authors)
+
+    if root.get_view("items") is .Some(items_val) {
+        if items_val.is_array() {
+            for i in 0u64..items_val.len() {
+                if items_val.at_view(i) is .Some(item_val) {
+                    if item_val.is_object() {
+                        let entry: Entry = parse_json_item(item_val)
+                        feed.entries.push(entry)
+                    }
+                }
+            }
+        }
+    }
+
+    // Per JSON Feed 1.1 spec, entries without authors inherit the feed's authors
+    if !feed.authors.is_empty() {
+        for i in 0u64..feed.entries.len() {
+            if feed.entries[i].authors.is_empty() {
+                for a in feed.authors {
+                    feed.entries[i].authors.push(a.clone())
+                }
+            }
+        }
+    }
+
+    feed
+}
+
+priv fn parse_json_item(obj: std.json.Value) -> Entry {
+    let entry: Entry = Entry.empty()
+
+    // Spec recommends coercing numeric `id` to string
+    if obj.get_view("id") is .Some(id_v) {
+        match id_v {
+            .Str { value } => entry.id = value.clone(),
+            .Number { value } => entry.id = value.text.clone(),
+            .Null | .Bool { .. } | .List { .. } | .Object { .. } => {},
+        }
+    }
+
+    if json_str_field(obj, "url") is .Some(u) { entry.links.push(Link.new(u, .None)) }
+    if json_str_field(obj, "external_url") is .Some(u) { entry.links.push(Link.new(u, .None)) }
+    if json_str_field(obj, "title") is .Some(t) { entry.title = .Some(Text.plain(t)) }
+
+    if json_str_field(obj, "content_html") is .Some(html) {
+        entry.content = .Some(Content {
+            body: .Some(html.trim()),
+            content_type: "text/html",
+            length: .Some(html.len()),
+            src: .None,
+        })
+    }
+    if json_str_field(obj, "summary") is .Some(sum) {
+        entry.summary = .Some(Text.plain(sum))
+    }
+    if json_str_field(obj, "content_text") is .Some(txt) {
+        if entry.content is .None {
+            entry.content = .Some(Content {
+                body: .Some(txt.trim()),
+                content_type: "text/plain",
+                length: .Some(txt.len()),
+                src: .None,
+            })
+        } else if entry.summary is .None {
+            entry.summary = .Some(Text.plain(txt))
+        }
+    }
+
+    let img_opt: Option<str> = json_str_field(obj, "image")
+    let banner_opt: Option<str> = json_str_field(obj, "banner_image")
+    if img_opt is .Some(_) || banner_opt is .Some(_) {
+        let mo: MediaObject = media_object_with_source(.JsonFeed)
+        if img_opt is .Some(img_url) {
+            if is_valid_url(img_url) {
+                let mc: MediaContent = MediaContent.empty()
+                mc.url = .Some(img_url)
+                mo.content.push(mc)
+            }
+        }
+        if banner_opt is .Some(banner_url) {
+            if is_valid_url(banner_url) {
+                mo.thumbnails.push(MediaThumbnail.new(Image.new(move banner_url)))
+            }
+        }
+        if media_object_is_not_empty(mo) {
+            entry.media.push(mo)
+        }
+    }
+
+    if json_str_field(obj, "date_published") is .Some(d) {
+        entry.published = web_feeds.parse_timestamp(d)
+    }
+    if json_str_field(obj, "date_modified") is .Some(d) {
+        entry.updated = web_feeds.parse_timestamp(d)
+    }
+    if json_str_field(obj, "language") is .Some(lang) {
+        entry.language = .Some(lang)
+    }
+
+    collect_json_authors(obj, mut entry.authors)
+
+    if obj.get_view("tags") is .Some(tags_v) {
+        if tags_v.is_array() {
+            for i in 0u64..tags_v.len() {
+                if tags_v.at_view(i) is .Some(tv) {
+                    if tv.as_str() is .Some(tag) {
+                        entry.categories.push(Category.new(tag))
+                    }
+                }
+            }
+        }
+    }
+
+    if obj.get_view("attachments") is .Some(att_v) {
+        if att_v.is_array() {
+            for i in 0u64..att_v.len() {
+                if att_v.at_view(i) is .Some(av) {
+                    if json_str_field(av, "url") is .Some(u) {
+                        let link: Link = Link.new(u, .None)
+                        link.media_type = json_str_field(av, "mime_type")
+                        link.title = json_str_field(av, "title")
+                        if av.get_view("size_in_bytes") is .Some(sz_v) {
+                            link.length = sz_v.as_u64()
+                        }
+                        entry.links.push(link)
+                    }
+                }
+            }
+        }
+    }
+
+    entry
+}
+
+priv fn collect_json_authors(obj: std.json.Value, mut out: Vec<Person>) {
+    if obj.get_view("author") is .Some(a_val) {
+        add_json_author(a_val, mut out)
+    }
+    if obj.get_view("authors") is .Some(arr_val) {
+        if arr_val.is_array() {
+            for i in 0u64..arr_val.len() {
+                if arr_val.at_view(i) is .Some(av) {
+                    add_json_author(av, mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn add_json_author(av: std.json.Value, mut out: Vec<Person>) {
+    let .Some(name) = json_str_field(av, "name") else { return }
+    let exists: bool = for existing in out {
+        if existing.name == .Some(name.clone()) { break true }
+    } else {
+        false
+    }
+    if !exists {
+        let p: Person = Person.parse(name)
+        p.role = .Some("author")
+        p.uri = json_str_field(av, "url")
+        out.push(p)
+    }
+}
+
+priv fn json_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn is_valid_url(s: str) -> bool {
+    try {
+        let _ = std.url.parse(s)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}

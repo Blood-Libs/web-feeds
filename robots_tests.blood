@@ -1,0 +1,519 @@
+/// Comprehensive test suite for `web_feeds.robots` (RFC 9309 + Google robotstxt + texting_robots + reppy).
+namespace web_feeds.robots
+
+test "robots_rfc9309_canonical_example" {
+    let txt: str = "# /robots.txt for http://www.fict.org/\n# comments to webmaster@fict.org\n\nUser-agent: unhipbot\nDisallow: /\n\nUser-agent: webcrawler\nUser-agent: excite\nDisallow:\n\nUser-agent: *\nDisallow: /org/plans.html\nAllow: /org/\nAllow: /serv\nAllow: /~mak\nDisallow: /"
+
+    let parsed: RobotsTxt = parse(txt)
+
+    let unhip: Robot = parsed.for_agent("unhipbot")
+    assert unhip.allowed("/robots.txt")
+    assert !unhip.allowed("/")
+    assert !unhip.allowed("/index.html")
+    assert !unhip.allowed("/org/about.html")
+    assert !unhip.allowed("/~mak/mak.html")
+
+    let wc: Robot = parsed.for_agent("webcrawler")
+    assert wc.allowed("/")
+    assert wc.allowed("/org/plans.html")
+    assert wc.allowed("/robots.txt")
+
+    let ex: Robot = parsed.for_agent("excite")
+    assert ex.allowed("/")
+    assert ex.allowed("/org/plans.html")
+
+    let other: Robot = parsed.for_agent("anything")
+    assert other.allowed("/robots.txt")
+    assert !other.allowed("/")
+    assert !other.allowed("/index.html")
+    assert other.allowed("/server.html")
+    assert other.allowed("/services/fast.html")
+    assert other.allowed("/services/slow.html")
+    assert !other.allowed("/orgo.gif")
+    assert other.allowed("/org/about.html")
+    assert !other.allowed("/org/plans.html")
+    assert !other.allowed("/%7Ejim/jim.html")
+    assert other.allowed("/~mak/mak.html")
+}
+
+test "robots_google_grouping_and_orphan_lines" {
+    let txt: str = "allow: /foo/bar/\n\nuser-agent: FooBot\ndisallow: /\nallow: /x/\nuser-agent: BarBot\ndisallow: /\nallow: /y/\n\n\nallow: /w/\nuser-agent: BazBot\n\nuser-agent: FooBot\nallow: /z/\ndisallow: /"
+
+    let doc: RobotsTxt = parse(txt)
+
+    let foo: Robot = doc.for_agent("FooBot")
+    assert foo.allowed("http://foo.bar/x/b")
+    assert foo.allowed("http://foo.bar/z/d")
+    assert !foo.allowed("http://foo.bar/y/c")
+    // Rule before first User-agent ignored when User-agent groups exist
+    assert !foo.allowed("http://foo.bar/foo/bar/")
+
+    let bar: Robot = doc.for_agent("BarBot")
+    assert bar.allowed("http://foo.bar/y/c")
+    assert bar.allowed("http://foo.bar/w/a")
+    assert !bar.allowed("http://foo.bar/z/d")
+    assert !bar.allowed("http://foo.bar/foo/bar/")
+
+    let baz: Robot = doc.for_agent("BazBot")
+    assert baz.allowed("http://foo.bar/z/d")
+    assert !baz.allowed("http://foo.bar/foo/bar/")
+}
+
+test "robots_google_grouping_with_sitemap_and_unknown_between_agents" {
+    let txt1: str = "User-agent: BarBot\nSitemap: https://foo.bar/sitemap\nUser-agent: *\nDisallow: /"
+    let d1: RobotsTxt = parse(txt1)
+    assert !d1.is_allowed("FooBot", "http://foo.bar/")
+    assert !d1.is_allowed("BarBot", "http://foo.bar/")
+    assert d1.sitemaps.len() == 1
+    assert d1.sitemaps[0] == "https://foo.bar/sitemap"
+
+    let txt2: str = "User-agent: FooBot\nInvalid-Unknown-Line: unknown\nUser-agent: *\nDisallow: /\n"
+    let d2: RobotsTxt = parse(txt2)
+    assert !d2.is_allowed("FooBot", "http://foo.bar/")
+    assert !d2.is_allowed("BarBot", "http://foo.bar/")
+}
+
+test "robots_rfc9309_most_specific_user_agent_and_boundaries" {
+    let txt: str = "User-agent: *\nDisallow: /\n\nUser-agent: Googlebot\nDisallow: /private\nAllow: /\n\nUser-agent: Googlebot-News\nDisallow: /ads\nAllow: /private\n\nUser-agent: A\nDisallow: /secret"
+
+    let doc: RobotsTxt = parse(txt)
+
+    // Exact match on most specific product token
+    let gnews: Robot = doc.for_agent("Googlebot-News")
+    assert gnews.allowed("/private/story")
+    assert !gnews.allowed("/ads/banner")
+
+    // Versioned caller matches Googlebot-News via `/` boundary
+    let gnews_v: Robot = doc.for_agent("Googlebot-News/2.1")
+    assert gnews_v.allowed("/private/story")
+    assert !gnews_v.allowed("/ads/banner")
+
+    // Googlebot-Image falls back to Googlebot (more specific than `*`) via `-` boundary
+    let gimg: Robot = doc.for_agent("Googlebot-Image")
+    assert !gimg.allowed("/private/pic.jpg")
+    assert gimg.allowed("/ads/banner.jpg")
+
+    // Unrelated bot falls back to `*`
+    let random: Robot = doc.for_agent("RandomCrawler")
+    assert !random.allowed("/anything")
+
+    // Non-boundary prefix `A` must NOT match `Agent` (falls back to `*`)
+    let agent: Robot = doc.for_agent("Agent")
+    assert !agent.allowed("/public")
+    // Exact `A` matches `User-agent: A`
+    let bot_a: Robot = doc.for_agent("A")
+    assert bot_a.allowed("/public")
+    assert !bot_a.allowed("/secret")
+}
+
+test "robots_google_case_insensitivity_and_path_case_sensitivity" {
+    let txt: str = "USER-AGENT: FooBot\nALLOW: /x/\nDISALLOW: /\n\nuser-agent: BarBot\nallow: /x/\ndisallow: /\n\nuSeR-aGeNt: BAZBOT\nAlLoW: /x/\ndIsAlLoW: /"
+    let doc: RobotsTxt = parse(txt)
+    for bot in ["FooBot", "BarBot", "BazBot", "foobot", "BAZBOT"] {
+        assert doc.is_allowed(bot, "http://foo.bar/x/y")
+        assert !doc.is_allowed(bot, "http://foo.bar/a/b")
+        // Path rules are case-sensitive
+        assert !doc.is_allowed(bot, "http://foo.bar/X/y")
+    }
+}
+
+test "robots_google_longest_match_and_allow_tiebreak" {
+    let r1: Robot = Robot.new("FooBot", "user-agent: FooBot\ndisallow: /x/page.html\nallow: /x/")
+    assert !r1.allowed("http://foo.bar/x/page.html")
+    assert r1.allowed("http://foo.bar/x/other.html")
+
+    let r2: Robot = Robot.new("FooBot", "user-agent: FooBot\nallow: /x/page.html\ndisallow: /x/")
+    assert r2.allowed("http://foo.bar/x/page.html")
+    assert !r2.allowed("http://foo.bar/x/")
+
+    let r3: Robot = Robot.new("FooBot", "user-agent: FooBot\ndisallow: \nallow: ")
+    assert r3.allowed("http://foo.bar/x/page.html")
+
+    // Tiebreak: Allow wins equal-length rule
+    let r4: Robot = Robot.new("FooBot", "user-agent: FooBot\ndisallow: /\nallow: /")
+    assert r4.allowed("http://foo.bar/x/page.html")
+
+    let r5: Robot = Robot.new("FooBot", "user-agent: FooBot\ndisallow: /x\nallow: /x/")
+    assert !r5.allowed("http://foo.bar/x")
+    assert r5.allowed("http://foo.bar/x/")
+
+    let r6: Robot = Robot.new("FooBot", "user-agent: FooBot\ndisallow: /x/page.html\nallow: /x/page.html")
+    assert r6.allowed("http://foo.bar/x/page.html")
+
+    // Wildcard length: `/*.html` (7) beats `/page` (5), `/x/page.` (8) beats `/*.html` (7)
+    let r7: Robot = Robot.new("FooBot", "user-agent: FooBot\nallow: /page\ndisallow: /*.html")
+    assert !r7.allowed("http://foo.bar/page.html")
+    assert r7.allowed("http://foo.bar/page")
+
+    let r8: Robot = Robot.new("FooBot", "user-agent: FooBot\nallow: /x/page.\ndisallow: /*.html")
+    assert r8.allowed("http://foo.bar/x/page.html")
+    assert !r8.allowed("http://foo.bar/x/y.html")
+
+    // `/$` (len 2) beats `/` (len 1)
+    let r9: Robot = Robot.new("BobBot", "allow: /$\ndisallow: /")
+    assert r9.allowed("http://example.com/")
+    assert !r9.allowed("http://example.com/page.htm")
+}
+
+test "robots_rfc9309_percent_encoding_normalization" {
+    // Query string with embedded URL
+    let r1: Robot = Robot.new("FooBot", "User-agent: FooBot\nDisallow: /\nAllow: /foo/bar?qux=taz&baz=http://foo.bar?tar&par")
+    assert r1.allowed("http://foo.bar/foo/bar?qux=taz&baz=http://foo.bar?tar&par")
+
+    // Non-ASCII UTF-8 rule matches raw UTF-8, uppercase %XX, and lowercase %xx
+    let r2: Robot = Robot.new("FooBot", "User-agent: FooBot\nDisallow: /\nAllow: /foo/bar/ツ")
+    assert r2.allowed("http://foo.bar/foo/bar/ツ")
+    assert r2.allowed("http://foo.bar/foo/bar/%E3%83%84")
+    assert r2.allowed("http://foo.bar/foo/bar/%e3%83%84")
+    assert r2.allowed("/foo/bar/ツ")
+    assert r2.allowed("/foo/bar/%E3%83%84")
+
+    // Percent-encoded UTF-8 rule matches raw UTF-8 and different hex casing
+    let r3: Robot = Robot.new("FooBot", "User-agent: FooBot\nDisallow: /\nAllow: /foo/bar/%e3%83%84")
+    assert r3.allowed("http://foo.bar/foo/bar/%E3%83%84")
+    assert r3.allowed("http://foo.bar/foo/bar/ツ")
+
+    // Encoded ASCII octets stay distinct from unencoded ASCII (Google C++ test)
+    let r4: Robot = Robot.new("FooBot", "User-agent: FooBot\nDisallow: /\nAllow: /foo/bar/%62%61%7A")
+    assert !r4.allowed("http://foo.bar/foo/bar/baz")
+    assert r4.allowed("http://foo.bar/foo/bar/%62%61%7A")
+    assert r4.allowed("http://foo.bar/foo/bar/%62%61%7a")
+
+    // Reserved `%2F` does not match literal `/`
+    let r5: Robot = Robot.new("FooBot", "User-agent: *\nDisallow: /a%2fb")
+    assert !r5.allowed("/a%2Fb")
+    assert !r5.allowed("/a%2fb")
+    assert r5.allowed("/a/b")
+
+    assert normalize_url_path("/á") == "/%C3%A1"
+    assert normalize_url_path("/%aa") == "/%AA"
+    assert normalize_url_path("") == "/"
+    assert normalize_url_path("https://example.com") == "/"
+}
+
+test "robots_wildcards_end_anchors_and_google_doc_checks" {
+    // /fish and /fish*
+    for rule_pat in ["/fish", "/fish*"] {
+        let txt: str = "user-agent: FooBot\ndisallow: /\nallow: $rule_pat"
+        let r: Robot = Robot.new("FooBot", txt)
+        assert !r.allowed("http://foo.bar/bar")
+        assert r.allowed("http://foo.bar/fish")
+        assert r.allowed("http://foo.bar/fish/salmon")
+        assert r.allowed("http://foo.bar/fishheads")
+        assert r.allowed("http://foo.bar/fishheads/yummy.html")
+        assert r.allowed("http://foo.bar/fish.html?id=anything")
+        assert !r.allowed("http://foo.bar/Fish.asp")
+        assert !r.allowed("http://foo.bar/catfish")
+        assert !r.allowed("http://foo.bar/?id=fish")
+    }
+
+    // /*.php
+    let r_php: Robot = Robot.new("FooBot", "user-agent: FooBot\ndisallow: /\nallow: /*.php")
+    assert !r_php.allowed("http://foo.bar/bar")
+    assert r_php.allowed("http://foo.bar/filename.php")
+    assert r_php.allowed("http://foo.bar/folder/filename.php")
+    assert r_php.allowed("http://foo.bar//folder/any.php.file.html")
+    assert r_php.allowed("http://foo.bar/filename.php/")
+    assert r_php.allowed("http://foo.bar/index?f=filename.php/")
+    assert !r_php.allowed("http://foo.bar/php/")
+    assert !r_php.allowed("http://foo.bar/index?php")
+    assert !r_php.allowed("http://foo.bar/windows.PHP")
+
+    // /*.php$
+    let r_php_end: Robot = Robot.new("FooBot", "user-agent: FooBot\ndisallow: /\nallow: /*.php$")
+    assert !r_php_end.allowed("http://foo.bar/bar")
+    assert r_php_end.allowed("http://foo.bar/filename.php")
+    assert r_php_end.allowed("http://foo.bar/folder/filename.php")
+    assert r_php_end.allowed("http://foo.bar/a.php.php")
+    assert !r_php_end.allowed("http://foo.bar/filename.php?parameters")
+    assert !r_php_end.allowed("http://foo.bar/filename.php/")
+    assert !r_php_end.allowed("http://foo.bar/filename.php5")
+    assert !r_php_end.allowed("http://foo.bar/aaaphpaaa")
+
+    // Leading wildcards & start anchoring
+    let r_start: Robot = Robot.new("BobBot", "User-agent: *\nAllow: /ocean\nDisallow: /tooth$\nDisallow: /fish*$")
+    assert r_start.allowed("/ocean")
+    assert !r_start.allowed("/fish")
+    assert r_start.allowed("/shark/tooth")
+    assert !r_start.allowed("/tooth")
+    assert r_start.allowed("/toothy")
+    assert r_start.allowed("/shark/fish")
+    assert !r_start.allowed("/fish/fins")
+    assert !r_start.allowed("/fishy")
+
+    let r_lead: Robot = Robot.new("meow", "User-agent: meow\nDisallow: /\nAllow: ****/cats\nAllow: */kangaroos")
+    assert !r_lead.allowed("/kangaroo/zebra/cat/page.html")
+    assert r_lead.allowed("/cats.html")
+    assert r_lead.allowed("/get/more/cats/page.html")
+    assert r_lead.allowed("/heaps/of/kangaroos/page.html")
+
+    // Non-regex literal metacharacters (`(`, `|`, `)`) and inline `$`
+    let r_lit: Robot = Robot.new("BobBot", "User-Agent: *\nDisallow: /\nAllow: /(Cat|Dog).html\nAllow: /price$50")
+    assert r_lit.allowed("/(Cat|Dog).html")
+    assert !r_lit.allowed("/Cat.html")
+    assert r_lit.allowed("/price$50/item")
+    assert !r_lit.allowed("/price")
+}
+
+test "robots_adversarial_stars_and_comments_and_forgiveness" {
+    // Pathological star run (diecastlegends.com regression) — linear time, no ReDoS
+    let txt_stars: str = "User-agent: *\nDisallow: /basket*\nDisallow: /*?************************************************************************************donotindex=1*"
+    let r_stars: Robot = Robot.new("BobBot", txt_stars)
+    assert !r_stars.allowed("/basket")
+    assert !r_stars.allowed("/basket/ball")
+    assert r_stars.allowed("/example/file?xyz=42")
+    assert !r_stars.allowed("/example/file?xyz=42&donotindex=1")
+
+    // Inline `#` comment strips `#qux`
+    let r_cmt: Robot = Robot.new("FooBot", "User-agent: FooBot\n# Disallow: /\nDisallow: /foo/quz#qux\nAllow: /")
+    assert r_cmt.allowed("http://foo.bar/foo/bar")
+    assert !r_cmt.allowed("http://foo.bar/foo/quz")
+
+    // Disallow / Sitemap / User-agent / Crawl-delay typos & colonless directives
+    let txt_forgive: str = "user-agent FooBot\ndisallow /a\ndissallow: /b\ndissalow: /c\ndisalow: /d\ndiasllow: /e\ndisallaw: /f\ndissallow/g\nsite-map: /s1\nsite map: /s2\ncrawl delay: 2.5"
+    let r_f: Robot = Robot.new("FooBot", txt_forgive)
+    assert !r_f.allowed("/a")
+    assert !r_f.allowed("/b")
+    assert !r_f.allowed("/c")
+    assert !r_f.allowed("/d")
+    assert !r_f.allowed("/e")
+    assert !r_f.allowed("/f")
+    // No space or colon after keyword -> ignored
+    assert r_f.allowed("/g")
+    assert r_f.sitemaps.len() == 2
+    assert r_f.sitemaps[0] == "/s1"
+    assert r_f.sitemaps[1] == "/s2"
+    assert r_f.delay == .Some(2.5)
+}
+
+test "robots_crawl_delay_and_evil_utf8_and_nulls_and_crlf" {
+    let txt_cd: str = "Crawl-Delay: 42\nUser-Agent: A\nCrawl-Delay: 1.5\nUser-Agent: B\nUser-Agent: C\nCrawl-Delay: 420\nUser-Agent: D\nCrawl-Delay: -1.25\nUser-Agent: E\nCrawl-Delay: 8\nUser-Agent: Zero\nCrawl-Delay: 0\nUser-Agent: *\nDisallow: /x"
+    let doc: RobotsTxt = parse(txt_cd)
+    assert doc.for_agent("A").delay == .Some(1.5)
+    assert doc.for_agent("B").delay == .Some(420.0)
+    assert doc.for_agent("C").delay == .Some(420.0)
+    assert doc.for_agent("D").delay == .Some(8.0)
+    assert doc.for_agent("Zero").delay == .Some(0.0)
+    assert doc.for_agent("Other").delay == .Some(42.0)
+
+    // Mixed \r\r\n and \n line endings
+    let mixed: str = "\rUser-agent: *\r\rDisallow: /en-AU/party\r\r\r\n\n\r\nUser-Agent: BobBot\nDisallow: /fi-FI/party\r\r\nCrawl-Delay: 4"
+    let doc_m: RobotsTxt = parse(mixed)
+    assert !doc_m.is_allowed("RandomBot", "/en-AU/party")
+    let bob: Robot = doc_m.for_agent("BobBot")
+    assert bob.delay == .Some(4.0)
+    assert bob.allowed("/en-AU/party")
+    assert !bob.allowed("/fi-FI/party")
+
+    // Embedded NUL bytes treated as line breaks
+    let nul_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("User-Agent: *")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str("Allow: /family")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str("Disallow: /family/photos")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str("Crawl-Delay: 7")
+    let r_nul: Robot = Robot.new("Bot", nul_bytes.view_of())
+    assert r_nul.allowed("/family")
+    assert !r_nul.allowed("/family/photos")
+    assert r_nul.delay == .Some(7.0)
+
+    // Ill-formed UTF-8 bytes in directives skipped without crashing
+    let evil: std.bytes.Bytes = std.bytes.Bytes.new()
+    evil.push_str("User-Agent: A\nAllow: ")
+    evil.push_byte(0x41u8)
+    evil.push_byte(0xC2u8)
+    evil.push_byte(0xC3u8)
+    evil.push_byte(0xB1u8)
+    evil.push_str("\nSiteMap: ")
+    evil.push_byte(0xFFu8)
+    evil.push_str("\nCrawl-Delay: ")
+    evil.push_byte(0xC2u8)
+    evil.push_str("\nDisallow: /bob/")
+    let r_evil: Robot = Robot.new("A", evil.view_of())
+    assert !r_evil.allowed("/bob/")
+    assert r_evil.delay is .None
+    assert r_evil.sitemaps.is_empty()
+}
+
+test "robots_utf8_bom_variants" {
+    // Full 3-byte BOM, 2-byte partial, 1-byte partial all stripped at file start
+    let boms: Vec<Vec<u8>> = [[0xEFu8, 0xBBu8, 0xBFu8], [0xEFu8, 0xBBu8], [0xEFu8]]
+    for bom in boms {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_bytes(bom.view_of())
+        buf.push_str("User-Agent: foo\nDisallow: /secret\n")
+        let r: Robot = Robot.new("foo", buf.view_of())
+        assert !r.allowed("/secret")
+        assert r.allowed("/ok")
+    }
+
+    // Broken BOM ruins first line only
+    let broken: std.bytes.Bytes = std.bytes.Bytes.new()
+    broken.push_byte(0xEFu8)
+    broken.push_byte(0x11u8)
+    broken.push_byte(0xBFu8)
+    broken.push_str("User-Agent: foo\nDisallow: /only-orphan\n")
+    let doc_b: RobotsTxt = parse_bytes(broken.view_of())
+    assert doc_b.groups.is_empty()
+    assert !doc_b.is_allowed("anyone", "/only-orphan")
+
+    // Mid-file BOM is NOT stripped
+    let mid: std.bytes.Bytes = std.bytes.Bytes.new()
+    mid.push_str("User-Agent: foo\n")
+    mid.push_byte(0xEFu8)
+    mid.push_byte(0xBBu8)
+    mid.push_byte(0xBFu8)
+    mid.push_str("Disallow: /secret\n")
+    let r_mid: Robot = Robot.new("foo", mid.view_of())
+    assert r_mid.allowed("/secret")
+}
+
+test "robots_500kib_limit_and_midline_truncation" {
+    // Small custom limit verifies mid-line truncation drops the partial line cleanly
+    let txt: str = "User-agent: *\nDisallow: /keep\nDisallow: /secret_long_path\n"
+    let bs: [u8] = txt
+    // Cut inside `/secret_long_path` (right after `/sec`)
+    let doc: RobotsTxt = parse_with_options(bs, Options { max_bytes: 46u64 })
+    assert doc.truncated
+    let r: Robot = doc.for_agent("Bot")
+    assert !r.allowed("/keep")
+    // Partial `Disallow: /sec` was dropped cleanly rather than wrongly blocking `/sec`
+    assert r.allowed("/sec")
+    assert r.allowed("/secret_long_path")
+
+    // Exact RFC 9309 500 KiB limit (512,000 bytes)
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(520_000)
+    big.push_str("User-agent: *\nDisallow: /early\n")
+    let pad_line: str = "# padding line for 500 KiB limit check 0123456789\n"
+    while big.len() < 513_000u64 {
+        big.push_str(pad_line)
+    }
+    big.push_str("Disallow: /past-500kib\n")
+    let big_doc: RobotsTxt = parse_bytes(big.view_of())
+    assert big_doc.truncated
+    let rb: Robot = big_doc.for_agent("Bot")
+    assert !rb.allowed("/early")
+    assert rb.allowed("/past-500kib")
+}
+
+test "robots_url_construction" {
+    assert robots_url("https://twitter.com/halvarflake/status/123?s=20")? == "https://twitter.com/robots.txt"
+    assert robots_url("http://en.wikipedia.org/wiki/Gravity_hill?action=edit")? == "http://en.wikipedia.org/robots.txt"
+    assert robots_url("http://user:pass@example.com:8080/path?query#frag")? == "http://example.com:8080/robots.txt"
+    assert robots_url("http://user@example.com:80/path")? == "http://example.com/robots.txt"
+    assert robots_url("https://user@example.com:80/path")? == "https://example.com:80/robots.txt"
+
+    let bad_scheme: bool = try {
+        let _ = robots_url("ftp://linux-isos.org/")?
+        false
+    } catch {
+        RobotsError.UnsupportedScheme { scheme, .. } => scheme == "ftp",
+        RobotsError.InvalidUrl { .. } => false,
+    }
+    assert bad_scheme
+
+    let bad_rel: bool = try {
+        let _ = robots_url("/relative/path")?
+        false
+    } catch {
+        RobotsError.InvalidUrl { .. } => true,
+        RobotsError.UnsupportedScheme { .. } => false,
+    }
+    assert bad_rel
+
+    let bad_port: bool = try {
+        let _ = robots_url("http://:::cnn.com/")?
+        false
+    } catch {
+        RobotsError.InvalidUrl { .. } => true,
+        RobotsError.UnsupportedScheme { .. } => false,
+    }
+    assert bad_port
+
+    let bad_mailto: bool = try {
+        let _ = robots_url("mailto:ferris@rust.com")?
+        false
+    } catch {
+        RobotsError.UnsupportedScheme { scheme, .. } => scheme == "mailto",
+        RobotsError.InvalidUrl { .. } => false,
+    }
+    assert bad_mailto
+}
+
+test "robots_real_world_reddit_rules_and_precedence" {
+    let reddit: str = "# 80legs\nUser-agent: 008\nDisallow: /\n\nUser-Agent: bender\nDisallow: /my_shiny_metal_ass\n\nUser-agent: MJ12bot\nDisallow: /\n\nUser-Agent: *\nDisallow: /*.json\nDisallow: /*.xml\nDisallow: /*.rss\nAllow: /r/*.rss\nDisallow: /r/*/comments/*.rss\nDisallow: /*/comments/*?*sort=\nDisallow: /r/*/submit$\nDisallow: /r/*/submit/$\nDisallow: /message/compose*\nDisallow: /api\nDisallow: /*?*feed=\nAllow: /\nAllow: /sitemaps/*.xml\nAllow: /posts/*\n"
+
+    let doc: RobotsTxt = parse(reddit)
+
+    assert !doc.is_allowed("008", "/")
+    assert !doc.is_allowed("MJ12bot", "/r/blood")
+    assert !doc.is_allowed("bender", "/my_shiny_metal_ass")
+    assert doc.is_allowed("bender", "/api")
+
+    let bot: Robot = doc.for_agent("WebFeedsBot")
+    assert bot.allowed("https://www.reddit.com/r/blood")
+    assert !bot.allowed("https://www.reddit.com/r/blood.json")
+    assert !bot.allowed("https://www.reddit.com/feed.xml")
+    // Allow `/sitemaps/*.xml` (16) beats Disallow `/*.xml` (6)
+    assert bot.allowed("https://www.reddit.com/sitemaps/1.xml")
+    // Allow `/r/*.rss` (9) beats Disallow `/*.rss` (6)
+    assert !bot.allowed("https://www.reddit.com/hot.rss")
+    assert bot.allowed("https://www.reddit.com/r/blood.rss")
+    // Disallow `/r/*/comments/*.rss` (19) beats Allow `/r/*.rss` (9)
+    assert !bot.allowed("https://www.reddit.com/r/blood/comments/123.rss")
+    // Query-string wildcard match
+    assert !bot.allowed("https://www.reddit.com/r/blood/comments/123/post/?limit=5&sort=new")
+    assert bot.allowed("https://www.reddit.com/r/blood/comments/123/post/?limit=5")
+    // End-anchored submit rules
+    assert !bot.allowed("https://www.reddit.com/r/blood/submit")
+    assert !bot.allowed("https://www.reddit.com/r/blood/submit/")
+    assert bot.allowed("https://www.reddit.com/r/blood/submit/help")
+    assert !bot.allowed("https://www.reddit.com/message/compose?to=mod")
+    assert !bot.allowed("https://www.reddit.com/r/blood?a=1&feed=abc")
+}
+
+test "robots_adversarial_4kb_wildcard_end_anchor_linear_time" {
+    // Unlike regex-based engines that blow DFA limits on 4 KiB wildcard+$ rules,
+    // the two-pointer matcher compiles and runs cleanly in linear time.
+    let rule: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4200)
+    rule.push_str("User-agent: *\nDisallow: /a*")
+    for _ in 0u64..4096u64 {
+        rule.push_byte('A')
+    }
+    rule.push_str("*end$\n")
+
+    let r: Robot = Robot.new("Bot", rule.view_of())
+    assert r.allowed("/short")
+    assert r.allowed("/aBBBBend")
+
+    let matching: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4200)
+    matching.push_str("/a/prefix/")
+    for _ in 0u64..4096u64 {
+        matching.push_byte('A')
+    }
+    matching.push_str("/mid/end")
+    let match_url: str = std.bytes.Bytes.into_str_lossy(move matching)
+    assert !r.allowed(match_url)
+    let non_end: str = "$match_url/extra"
+    assert r.allowed(non_end)
+}
+
+test "robots_split_specific_groups_and_percent_edge_cases" {
+    let txt: str = "User-agent: *\nDisallow: /global\n\nUser-agent: Googlebot-News\nDisallow: /news-private\n\nUser-agent: Googlebot\nDisallow: /bot-private\n\nUser-agent: Googlebot-News\nDisallow: /news-extra\nCrawl-delay: 3\n"
+    let doc: RobotsTxt = parse(txt)
+    let gn: Robot = doc.for_agent("Googlebot-News")
+    // Merges BOTH Googlebot-News groups, does NOT inherit Googlebot or `*`
+    assert !gn.allowed("/news-private/1")
+    assert !gn.allowed("/news-extra/2")
+    assert gn.allowed("/bot-private/1")
+    assert gn.allowed("/global/1")
+    assert gn.delay == .Some(3.0)
+
+    // Incomplete percent sequences stay literal; spaces & angle brackets encoded
+    assert normalize_pattern("/100%") == "/100%"
+    assert normalize_pattern("/a%2") == "/a%2"
+    assert normalize_pattern("/a b<c>") == "/a%20b%3Cc%3E"
+    assert normalize_pattern("/a%2fb%c3%a9") == "/a%2Fb%C3%A9"
+}

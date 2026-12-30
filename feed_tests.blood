@@ -1,0 +1,522 @@
+/// Comprehensive test suite for `web_feeds.feed` and `web_feeds.date`, porting real-world
+/// cases from `feed-rs` across RSS 0.9x, RSS 1.0, RSS 2.0, Atom 0.3, Atom 1.0, JSON Feed 1.0/1.1,
+/// MediaRSS, iTunes, Dublin Core, `content:encoded`, `xml:base`, and broken feed timestamps.
+namespace web_feeds.feed
+
+// -----------------------------------------------------------------------------
+// Lenient date parsing (feed-rs/src/parser/util/tests.rs + extras)
+// -----------------------------------------------------------------------------
+
+test "date_lenient_rss2_and_rfc2822_broken_formats" {
+    // Reversed MDY order
+    assert web_feeds.parse_timestamp("Fri, Oct 7 2022 10:15:00 -0400")
+        == .Some(web_feeds.DateTime.utc(2022, 10, 7, 14, 15, 0))
+    // Full month name without weekday
+    assert web_feeds.parse_timestamp("26 August 2019 10:00:00 +0000")
+        == .Some(web_feeds.DateTime.utc(2019, 8, 26, 10, 0, 0))
+    // Year 0001 with non-RFC2822 `UTC` suffix
+    assert web_feeds.parse_timestamp("Mon, 01 Jan 0001 00:00:00 UTC")
+        == .Some(web_feeds.DateTime.utc(1, 1, 1, 0, 0, 0))
+    // `-0000` offset
+    assert web_feeds.parse_timestamp("Wed, 22 Jan 2020 10:58:02 -0000")
+        == .Some(web_feeds.DateTime.utc(2020, 1, 22, 10, 58, 2))
+    // Wrong weekday (25 Aug 2012 was a Saturday)
+    assert web_feeds.parse_timestamp("Wed, 25 Aug 2012 03:25:42 GMT")
+        == .Some(web_feeds.DateTime.utc(2012, 8, 25, 3, 25, 42))
+    // Long weekday spelling (`Thurs,`)
+    assert web_feeds.parse_timestamp("Thurs, 13 Jul 2011 07:38:00 GMT")
+        == .Some(web_feeds.DateTime.utc(2011, 7, 13, 7, 38, 0))
+    // Single-digit day + long month
+    assert web_feeds.parse_timestamp("2 September 2019 20:00:00 +0000")
+        == .Some(web_feeds.DateTime.utc(2019, 9, 2, 20, 0, 0))
+    // Single-digit hour + US TZ + missing seconds
+    assert web_feeds.parse_timestamp("24 Sep 2013 1:27 PDT")
+        == .Some(web_feeds.DateTime.utc(2013, 9, 24, 8, 27, 0))
+    // Invalid hour `24:` normalized to `00:` per feed-rs
+    assert web_feeds.parse_timestamp("5 Jun 2017 24:05 PDT")
+        == .Some(web_feeds.DateTime.utc(2017, 6, 5, 7, 5, 0))
+    // RFC 1123 with trailing `Z`
+    assert web_feeds.parse_timestamp("Tue, 15 Nov 2022 20:15:04 Z")
+        == .Some(web_feeds.DateTime.utc(2022, 11, 15, 20, 15, 4))
+    // Non-English weekday (`mer,`)
+    assert web_feeds.parse_timestamp("mer, 16 nov 2022 00:38:15 +0100")
+        == .Some(web_feeds.DateTime.utc(2022, 11, 15, 23, 38, 15))
+    // EDT without seconds
+    assert web_feeds.parse_timestamp("Thu, 01 Aug 2019 16:15 EDT")
+        == .Some(web_feeds.DateTime.utc(2019, 8, 1, 20, 15, 0))
+    // Two-digit RFC 822 year
+    assert web_feeds.parse_timestamp("Mon, 06 Sep 10 00:01:00 +0000")
+        == .Some(web_feeds.DateTime.utc(2010, 9, 6, 0, 1, 0))
+    // C asctime format
+    assert web_feeds.parse_timestamp("Wed Oct 5 14:23:00 2022")
+        == .Some(web_feeds.DateTime.utc(2022, 10, 5, 14, 23, 0))
+}
+
+test "date_lenient_rfc3339_iso_and_conversion" {
+    // Standard RFC 3339 with offset
+    assert web_feeds.parse_timestamp("2014-12-29T14:53:35+02:00")
+        == .Some(web_feeds.DateTime.utc(2014, 12, 29, 12, 53, 35))
+    // Missing colon in offset
+    assert web_feeds.parse_timestamp("2014-12-29T14:53:35+0200")
+        == .Some(web_feeds.DateTime.utc(2014, 12, 29, 12, 53, 35))
+    // Offset crossing date boundary
+    assert web_feeds.parse_timestamp("2016-10-01T00:00:00+10:00")
+        == .Some(web_feeds.DateTime.utc(2016, 9, 30, 14, 0, 0))
+    // Fractional seconds
+    assert web_feeds.parse_timestamp("2019-07-31T13:07:31.364Z")
+        == .Some(web_feeds.DateTime.utc_nano(2019, 7, 31, 13, 7, 31, 364000000u32))
+    // Space separator + UTC
+    assert web_feeds.parse_timestamp("2019-07-31 12:26:15 UTC")
+        == .Some(web_feeds.DateTime.utc(2019, 7, 31, 12, 26, 15))
+    // Date-only and slash blog date
+    assert web_feeds.parse_timestamp("2020-05-17")
+        == .Some(web_feeds.DateTime.utc(2020, 5, 17, 0, 0, 0))
+    assert web_feeds.parse_timestamp("2022/10/05 14:23:00")
+        == .Some(web_feeds.DateTime.utc(2022, 10, 5, 14, 23, 0))
+    // Invalid date returns None
+    assert web_feeds.parse_timestamp("not a date") is .None
+    assert web_feeds.parse_timestamp("2023-02-29T00:00:00Z") is .None
+
+    // Bridge to std.time.Timestamp and RFC 3339 formatting
+    let dt: web_feeds.DateTime = web_feeds.DateTime.utc_nano(2019, 7, 31, 13, 7, 31, 364000000u32)
+    assert dt.format_rfc3339() == "2019-07-31T13:07:31.364Z"
+    let .Some(ts) = dt.to_timestamp() else { assert false; return }
+    assert web_feeds.DateTime.from_timestamp(ts) == dt
+    // Year 0001 safely returns .None for std.time.Timestamp instead of overflowing
+    assert web_feeds.DateTime.utc(1, 1, 1, 0, 0, 0).to_timestamp() is .None
+}
+
+// -----------------------------------------------------------------------------
+// Helper tests: Person.parse, NPT, iTunes duration (feed-rs parity)
+// -----------------------------------------------------------------------------
+
+test "feed_person_name_email_variants" {
+    let p1: Person = Person.parse("First Last <user@example.com>")
+    assert p1.name == .Some("First Last") && p1.email == .Some("user@example.com")
+
+    let p2: Person = Person.parse("First Last [user@example.com]")
+    assert p2.name == .Some("First Last") && p2.email == .Some("user@example.com")
+
+    let p3: Person = Person.parse("First Last (user@example.com)")
+    assert p3.name == .Some("First Last") && p3.email == .Some("user@example.com")
+
+    let p4: Person = Person.parse("<user@example.com> First Last")
+    assert p4.name == .Some("First Last") && p4.email == .Some("user@example.com")
+
+    let p5: Person = Person.parse("Simon St.Laurent (mailto:simonstl@simonstl.com)")
+    assert p5.name == .Some("Simon St.Laurent") && p5.email == .Some("simonstl@simonstl.com")
+
+    let p6: Person = Person.parse("lawyer@boyer.net (Lawyer Boyer)")
+    assert p6.name == .Some("Lawyer Boyer") && p6.email == .Some("lawyer@boyer.net")
+
+    let p7: Person = Person.parse("jose@example.com（José）")
+    assert p7.name == .Some("José") && p7.email == .Some("jose@example.com")
+
+    let p8: Person = Person.parse("Zoë Long Name «zoe@example.com»")
+    assert p8.name == .Some("Zoë Long Name") && p8.email == .Some("zoe@example.com")
+
+    let p9: Person = Person.parse("user@example.com")
+    assert p9.name is .None && p9.email == .Some("user@example.com")
+
+    let p10: Person = Person.parse("  Plain Author  ")
+    assert p10.name == .Some("Plain Author") && p10.email is .None
+}
+
+test "feed_npt_and_itunes_duration_parsing" {
+    assert parse_npt_ms("12:05:35") == .Some((12u64 * 3600u64 + 5u64 * 60u64 + 35u64) * 1000u64)
+    assert parse_npt_ms("12:05:35.123") == .Some((12u64 * 3600u64 + 5u64 * 60u64 + 35u64) * 1000u64 + 123u64)
+    assert parse_npt_ms("123.45") == .Some(123450u64)
+    assert parse_npt_ms("1.251") == .Some(1251u64)
+    assert parse_npt_ms("1.2519") == .Some(1251u64)
+    assert parse_npt_ms("99999999999999999999999:05:35") == .Some(335000u64)
+    assert parse_npt_ms("invalid") is .None
+
+    // iTunes MM:SS and H:MM:SS and raw seconds
+    assert parse_itunes_duration_ms("26:53") == .Some((26u64 * 60u64 + 53u64) * 1000u64)
+    assert parse_itunes_duration_ms("5:00") == .Some(300000u64)
+    assert parse_itunes_duration_ms(" 16:11\n") == .Some((16u64 * 60u64 + 11u64) * 1000u64)
+    assert parse_itunes_duration_ms("1:02:03") == .Some(3723000u64)
+    assert parse_itunes_duration_ms("754") == .Some(754000u64)
+    assert parse_itunes_duration_ms("754.5") == .Some(754500u64)
+    assert parse_itunes_duration_ms("1:75") == .Some(119000u64)
+}
+
+// -----------------------------------------------------------------------------
+// RSS 2.0 & RSS 0.9x & RSS 1.0 tests
+// -----------------------------------------------------------------------------
+
+test "feed_rss2_spec_and_extensions" {
+    let xml_feed: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"\n     xmlns:atom=\"http://www.w3.org/2005/Atom\"\n     xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n     xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"\n     xmlns:wfw=\"http://wellformedweb.org/CommentAPI/\"\n     xmlns:media=\"http://search.yahoo.com/mrss/\">\n  <channel>\n    <title>Ars Technica</title>\n    <link>https://arstechnica.com</link>\n    <atom:link href=\"https://arstechnica.com/feed/\" rel=\"self\" type=\"application/rss+xml\"/>\n    <description>Serving the Technologist.</description>\n    <language>en-US</language>\n    <copyright>Copyright 2026</copyright>\n    <managingEditor>editor@arstechnica.com (Chief Editor)</managingEditor>\n    <webMaster>ops@arstechnica.com</webMaster>\n    <lastBuildDate>Tue, 06 Aug 2019 00:03:56 +0000</lastBuildDate>\n    <pubDate>Mon, 05 Aug 2019 12:00:00 +0000</pubDate>\n    <generator>WordPress 6.5</generator>\n    <ttl>60</ttl>\n    <category domain=\"https://arstechnica.com/tech\">Technology</category>\n    <image>\n      <url>https://arstechnica.com/logo.png</url>\n      <title>Ars Logo</title>\n      <link>https://arstechnica.com</link>\n      <width>32</width>\n      <height>32</height>\n    </image>\n    <item>\n      <title>Pure Blood Parsers</title>\n      <link>https://arstechnica.com/?p=1546121</link>\n      <comments>https://arstechnica.com/?p=1546121#comments</comments>\n      <wfw:commentRss>https://arstechnica.com/?p=1546121&amp;feed=rss2</wfw:commentRss>\n      <guid>https://arstechnica.com/?p=1546121</guid>\n      <dc:creator>Samuel Axon</dc:creator>\n      <pubDate>Mon, 05 Aug 2019 23:11:09 +0000</pubDate>\n      <category>Tech</category>\n      <category>Compilers</category>\n      <description><![CDATA[Short <b>summary</b> text.]]></description>\n      <content:encoded><![CDATA[<p>Full HTML article body.</p>]]></content:encoded>\n      <enclosure url=\"https://cdn.arstechnica.com/audio.mp3\" length=\"892854\" type=\"audio/mpeg\"/>\n      <media:thumbnail url=\"https://cdn.arstechnica.com/thumb.jpg\" width=\"1200\" height=\"630\"/>\n    </item>\n  </channel>\n</rss>"
+
+    let feed: Feed = parse(xml_feed)?
+    assert feed.feed_type == .Rss2
+    assert !feed.id.is_empty()
+    assert feed.title == .Some(Text.plain("Ars Technica"))
+    assert feed.description == .Some(Text.plain("Serving the Technologist."))
+    assert feed.language == .Some("en-us")
+    assert feed.rights == .Some(Text.plain("Copyright 2026"))
+    assert feed.ttl == .Some(60u32)
+    assert feed.updated == .Some(web_feeds.DateTime.utc(2019, 8, 6, 0, 3, 56))
+    assert feed.published == .Some(web_feeds.DateTime.utc(2019, 8, 5, 12, 0, 0))
+    assert feed.links.len() == 2
+    assert feed.links[0].href == "https://arstechnica.com/"
+    assert feed.links[1].rel == .Some("self")
+    assert feed.links[1].media_type == .Some("application/rss+xml")
+    assert feed.contributors.len() == 2
+    assert feed.contributors[0].name == .Some("Chief Editor")
+    assert feed.contributors[0].email == .Some("editor@arstechnica.com")
+    assert feed.contributors[0].role == .Some("managingEditor")
+    assert feed.contributors[1].role == .Some("webMaster")
+    assert feed.categories.len() == 1
+    assert feed.categories[0].term == "Technology"
+    assert feed.categories[0].scheme == .Some("https://arstechnica.com/tech")
+    assert feed.generator == .Some(Generator.new("WordPress 6.5"))
+    let .Some(logo) = feed.logo else { assert false; return }
+    assert logo.uri == "https://arstechnica.com/logo.png"
+    assert logo.width == .Some(32u32) && logo.height == .Some(32u32)
+
+    assert feed.entries.len() == 1
+    let e: view Entry = feed.entries[0]
+    assert e.id == "https://arstechnica.com/?p=1546121"
+    assert e.title == .Some(Text.plain("Pure Blood Parsers"))
+    assert e.authors.len() == 1
+    assert e.authors[0].name == .Some("Samuel Axon")
+    assert e.authors[0].role == .Some("creator")
+    assert e.published == .Some(web_feeds.DateTime.utc(2019, 8, 5, 23, 11, 9))
+    assert e.updated == e.published
+    assert e.summary == .Some(Text.html("Short <b>summary</b> text."))
+    let .Some(c) = e.content else { assert false; return }
+    assert c.content_type == "text/html"
+    assert c.body == .Some("<p>Full HTML article body.</p>")
+    assert e.links.len() == 3
+    assert e.links[1].target == .Some(.Comments)
+    assert e.links[2].target == .Some(.CommentsFeed)
+    assert e.categories.len() == 2
+
+    // Enclosure merged with MediaRSS thumbnail into 1 MediaObject
+    assert e.media.len() == 1
+    assert e.media[0].content.len() == 1
+    assert e.media[0].content[0].url == .Some("https://cdn.arstechnica.com/audio.mp3")
+    assert e.media[0].content[0].size == .Some(892854u64)
+    assert e.media[0].content[0].content_type == .Some("audio/mpeg")
+    assert e.media[0].thumbnails.len() == 1
+    assert e.media[0].thumbnails[0].image.width == .Some(1200u32)
+}
+
+test "feed_rss2_itunes_podcast_and_nested_categories" {
+    let xml_pod: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:itunes=\"http://www.itunes.com/dtds/podcast-1.0.dtd\">\n  <channel>\n    <title>Systems Cast</title>\n    <link>https://pod.example.com</link>\n    <itunes:author>Jane Host</itunes:author>\n    <itunes:explicit>true</itunes:explicit>\n    <itunes:image href=\"https://pod.example.com/art.jpg\"/>\n    <itunes:owner>\n      <itunes:name>Jane Host</itunes:name>\n      <itunes:email>jane@pod.example.com</itunes:email>\n    </itunes:owner>\n    <itunes:category text=\"Technology\">\n      <itunes:category text=\"Software How-To\"/>\n    </itunes:category>\n    <item>\n      <title>Ep 1: Zero-Copy</title>\n      <guid>ep-001</guid>\n      <enclosure url=\"https://pod.example.com/ep1.mp3\" length=\"12345678\" type=\"audio/mpeg\"/>\n      <itunes:duration>26:53</itunes:duration>\n      <itunes:season name=\"Season One\">1</itunes:season>\n      <itunes:episode display=\"1A\">1</itunes:episode>\n      <itunes:image href=\"https://pod.example.com/ep1.jpg\"/>\n      <itunes:author>Jane Host</itunes:author>\n    </item>\n  </channel>\n</rss>"
+
+    let feed: Feed = parse(xml_pod)?
+    assert feed.feed_type == .Rss2
+    assert feed.rating == .Some(MediaRating.new("itunes", "true"))
+    assert feed.logo is .Some(_)
+    assert feed.authors.len() == 1 && feed.authors[0].name == .Some("Jane Host")
+    assert feed.contributors.len() == 1 && feed.contributors[0].email == .Some("jane@pod.example.com")
+    assert feed.categories.len() == 1
+    assert feed.categories[0].term == "Technology"
+    assert feed.categories[0].subcategories.len() == 1
+    assert feed.categories[0].subcategories[0].term == "Software How-To"
+
+    assert feed.entries.len() == 1
+    let e: view Entry = feed.entries[0]
+    assert e.media.len() == 2
+    assert e.media[0].duration_ms == .Some((26u64 * 60u64 + 53u64) * 1000u64)
+    assert e.media[0].season == .Some(Season { name: .Some("Season One"), number: 1u32 })
+    assert e.media[0].episode == .Some(Episode { display: .Some("1A"), number: 1.0 })
+    assert e.media[0].thumbnails.len() == 1
+    assert e.media[1].content.len() == 1
+    assert e.media[1].content[0].url == .Some("https://pod.example.com/ep1.mp3")
+}
+
+test "feed_rss0_and_rss1_rdf" {
+    // RSS 0.91
+    let rss091: str = "<rss version=\"0.91\"><channel><title>Legacy 0.91</title><link>http://old.example.com/</link><description>Old school</description><item><title>First</title><link>http://old.example.com/1</link></item></channel></rss>"
+    let f0: Feed = parse(rss091)?
+    assert f0.feed_type == .Rss0
+    assert f0.title == .Some(Text.plain("Legacy 0.91"))
+    assert f0.entries.len() == 1
+    // Missing guid produces deterministic non-empty ID
+    assert !f0.entries[0].id.is_empty()
+    let f0_again: Feed = parse(rss091)?
+    assert f0.entries[0].id == f0_again.entries[0].id
+
+    // RSS 1.0 (RDF)
+    let rss1: str = "<?xml version=\"1.0\"?>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"\n         xmlns=\"http://purl.org/rss/1.0/\"\n         xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n         xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">\n  <channel rdf:about=\"http://xml.com/xml/news.rss\">\n    <title>XML.com</title>\n    <link>http://xml.com/pub</link>\n    <description>XML.com features news.</description>\n    <dc:creator>Editorial Team</dc:creator>\n    <dc:date>2020-01-15T08:00:00Z</dc:date>\n    <dc:language>en</dc:language>\n    <dc:rights>CC-BY</dc:rights>\n  </channel>\n  <image rdf:about=\"http://xml.com/universal/images/xml_tiny.gif\">\n    <title>XML.com</title>\n    <link>http://www.xml.com</link>\n    <url>http://xml.com/universal/images/xml_tiny.gif</url>\n  </image>\n  <item rdf:about=\"http://xml.com/pub/2000/08/09/xslt/xslt.html\">\n    <title>Processing Inclusions with XSLT</title>\n    <link>http://xml.com/pub/2000/08/09/xslt/xslt.html</link>\n    <dc:description>Using XSLT for inclusions.</dc:description>\n    <dc:creator>Bob DuCharme</dc:creator>\n    <dc:date>2000-08-09T12:00:00Z</dc:date>\n    <content:encoded><![CDATA[<p>XSLT body</p>]]></content:encoded>\n  </item>\n</rdf:RDF>"
+
+    let f1: Feed = parse(rss1)?
+    assert f1.feed_type == .Rss1
+    assert f1.title == .Some(Text.plain("XML.com"))
+    assert f1.authors.len() == 1 && f1.authors[0].name == .Some("Editorial Team")
+    assert f1.published == .Some(web_feeds.DateTime.utc(2020, 1, 15, 8, 0, 0))
+    assert f1.language == .Some("en")
+    assert f1.rights == .Some(Text.plain("CC-BY"))
+    assert f1.logo is .Some(_)
+    assert f1.entries.len() == 1
+    assert f1.entries[0].title == .Some(Text.plain("Processing Inclusions with XSLT"))
+    assert f1.entries[0].summary == .Some(Text.plain("Using XSLT for inclusions."))
+    assert f1.entries[0].authors[0].name == .Some("Bob DuCharme")
+    let .Some(c1) = f1.entries[0].content else { assert false; return }
+    assert c1.body == .Some("<p>XSLT body</p>")
+}
+
+// -----------------------------------------------------------------------------
+// Atom 1.0, Atom 0.3, MediaRSS YouTube, xml:base, standalone entry
+// -----------------------------------------------------------------------------
+
+test "feed_atom1_rfc4287_xhtml_and_mediarss_youtube" {
+    let atom1: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:media=\"http://search.yahoo.com/mrss/\" xml:lang=\"en\">\n  <title type=\"text\">dive into mark</title>\n  <subtitle type=\"html\">A &lt;em&gt;lot&lt;/em&gt; of effort</subtitle>\n  <updated>2005-07-31T12:29:29Z</updated>\n  <id>tag:example.org,2003:3</id>\n  <link rel=\"alternate\" type=\"text/html\" hreflang=\"en\" href=\"http://example.org/\"/>\n  <link rel=\"self\" type=\"application/atom+xml\" href=\"http://example.org/feed.atom\"/>\n  <rights>Copyright (c) 2003, Mark Pilgrim</rights>\n  <generator uri=\"http://www.example.com/\" version=\"1.0\">Example Toolkit</generator>\n  <icon>http://example.org/favicon.ico</icon>\n  <logo>http://example.org/logo.png</logo>\n  <entry>\n    <title>Atom draft-07 snapshot</title>\n    <link href=\"http://example.org/2005/04/02/atom\"/>\n    <link rel=\"enclosure\" type=\"audio/mpeg\" length=\"1337\" href=\"http://example.org/audio/podcast.mp3\"/>\n    <id>tag:example.org,2003:3.2397</id>\n    <updated>2005-07-31T12:29:29Z</updated>\n    <published>2003-12-13T08:29:29-04:00</published>\n    <author>\n      <name>Mark Pilgrim</name>\n      <uri>http://example.org/</uri>\n      <email>f8dy@example.com</email>\n    </author>\n    <contributor><name>Sam Ruby</name></contributor>\n    <category term=\"atom\" scheme=\"http://example.org/ns\" label=\"Atom Syndication\"/>\n    <content type=\"xhtml\" xml:lang=\"en\" xml:base=\"http://diveintomark.org/\">\n      <div xmlns=\"http://www.w3.org/1999/xhtml\"><p><i>[Update: Done.]</i></p></div>\n    </content>\n    <media:group>\n      <media:title>Video Title</media:title>\n      <media:content url=\"https://www.youtube.com/v/abc\" type=\"application/x-shockwave-flash\" width=\"640\" height=\"390\"/>\n      <media:thumbnail url=\"https://i1.ytimg.com/vi/abc/hqdefault.jpg\" width=\"480\" height=\"360\"/>\n      <media:description>Video description</media:description>\n      <media:community>\n        <media:starRating count=\"15020\" average=\"4.95\" min=\"1\" max=\"5\"/>\n        <media:statistics views=\"304321\" favorites=\"42\"/>\n      </media:community>\n    </media:group>\n  </entry>\n</feed>"
+
+    let feed: Feed = parse(atom1)?
+    assert feed.feed_type == .Atom
+    assert feed.id == "tag:example.org,2003:3"
+    assert feed.language == .Some("en")
+    assert feed.title == .Some(Text.plain("dive into mark"))
+    assert feed.description == .Some(Text.html("A <em>lot</em> of effort"))
+    assert feed.updated == .Some(web_feeds.DateTime.utc(2005, 7, 31, 12, 29, 29))
+    assert feed.rights == .Some(Text.plain("Copyright (c) 2003, Mark Pilgrim"))
+    let .Some(gen) = feed.generator else { assert false; return }
+    assert gen.content == "Example Toolkit" && gen.uri == .Some("http://www.example.com/") && gen.version == .Some("1.0")
+    assert feed.icon == .Some(Image.new("http://example.org/favicon.ico"))
+    assert feed.logo == .Some(Image.new("http://example.org/logo.png"))
+
+    assert feed.entries.len() == 1
+    let e: view Entry = feed.entries[0]
+    assert e.id == "tag:example.org,2003:3.2397"
+    assert e.published == .Some(web_feeds.DateTime.utc(2003, 12, 13, 12, 29, 29))
+    assert e.links[0].rel == .Some("alternate")
+    assert e.links[1].rel == .Some("enclosure") && e.links[1].length == .Some(1337u64)
+    assert e.authors.len() == 1 && e.authors[0].email == .Some("f8dy@example.com")
+    assert e.contributors.len() == 1 && e.contributors[0].name == .Some("Sam Ruby")
+    assert e.categories.len() == 1 && e.categories[0].label == .Some("Atom Syndication")
+    assert e.base == .Some("http://diveintomark.org/")
+    assert e.language == .Some("en")
+    let .Some(c) = e.content else { assert false; return }
+    assert c.content_type == "application/xhtml+xml"
+    assert c.body == .Some("<p><i>[Update: Done.]</i></p>")
+
+    // MediaRSS group + YouTube community stats
+    assert e.media.len() == 1
+    assert e.media[0].title == .Some(Text.plain("Video Title"))
+    assert e.media[0].content.len() == 1
+    assert e.media[0].content[0].width == .Some(640u32)
+    assert e.media[0].thumbnails.len() == 1
+    let m0: MediaObject = feed.entries[0].media[0].clone()
+    if m0.community is .Some(comm) {
+        assert comm.stars_count == .Some(15020u64)
+        assert comm.stars_avg == .Some(4.95)
+        assert comm.stats_views == .Some(304321u64)
+        assert comm.stats_favorites == .Some(42u64)
+    } else {
+        assert false
+    }
+}
+
+test "feed_atom03_and_xml_base_and_standalone_entry" {
+    let atom03: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<feed version=\"0.3\" xmlns=\"http://purl.org/atom/ns#\" xml:base=\"feed/base/\">\n  <title>Atom 0.3 Blog</title>\n  <tagline>Old Atom tagline</tagline>\n  <copyright>2004 Example</copyright>\n  <modified>2004-05-01T10:00:00Z</modified>\n  <author><name>Alice</name><url>https://alice.example/</url></author>\n  <entry>\n    <id>entry-03</id>\n    <title>Hello 0.3</title>\n    <link href=\"post.html\"/>\n    <issued>2004-05-01T09:00:00Z</issued>\n    <modified>2004-05-01T10:00:00Z</modified>\n  </entry>\n</feed>"
+
+    let bs: [u8] = atom03
+    let feed: Feed = parse_with_options(bs, ParseOptions { base_uri: .Some("https://example.com") })?
+    assert feed.feed_type == .Atom03
+    assert feed.description == .Some(Text.plain("Old Atom tagline"))
+    assert feed.rights == .Some(Text.plain("2004 Example"))
+    assert feed.updated == .Some(web_feeds.DateTime.utc(2004, 5, 1, 10, 0, 0))
+    assert feed.authors[0].uri == .Some("https://alice.example/")
+    assert feed.entries.len() == 1
+    assert feed.entries[0].links[0].href == "https://example.com/feed/base/post.html"
+    assert feed.entries[0].published == .Some(web_feeds.DateTime.utc(2004, 5, 1, 9, 0, 0))
+
+    // Standalone Atom <entry> with <content src="...">
+    let single_entry: str = "<entry xmlns=\"http://www.w3.org/2005/Atom\">\n  <id>urn:uuid:1234</id>\n  <title>Standalone</title>\n  <updated>2026-12-29T00:00:00Z</updated>\n  <content type=\"application/pdf\" src=\"https://example.com/doc.pdf\"/>\n</entry>"
+    let f_single: Feed = parse(single_entry)?
+    assert f_single.feed_type == .Atom
+    assert f_single.entries.len() == 1
+    assert f_single.entries[0].id == "urn:uuid:1234"
+    let .Some(sc) = f_single.entries[0].content else { assert false; return }
+    assert sc.content_type == "application/pdf"
+    let .Some(src_link) = sc.src else { assert false; return }
+    assert src_link.href == "https://example.com/doc.pdf"
+}
+
+// -----------------------------------------------------------------------------
+// JSON Feed 1.0 & 1.1 tests (feed-rs/src/parser/json/tests.rs)
+// -----------------------------------------------------------------------------
+
+test "feed_json_10_and_11_full_coverage" {
+    let jf: str = "{\n  \"version\": \"https://jsonfeed.org/version/1.1\",\n  \"title\": \"Elastic Tech\",\n  \"home_page_url\": \"https://example.org/\",\n  \"feed_url\": \"https://example.org/feed.json\",\n  \"description\": \"Engineering blog\",\n  \"icon\": \"https://example.org/icon.png\",\n  \"favicon\": \"https://example.org/favicon.png\",\n  \"language\": \"en-US\",\n  \"author\": { \"name\": \"Feed Author A\", \"url\": \"https://example.org/a\" },\n  \"authors\": [\n    { \"name\": \"Feed Author A\" },\n    { \"name\": \"Feed Author B\" }\n  ],\n  \"items\": [\n    {\n      \"id\": \"post-1\",\n      \"url\": \"https://example.org/post-1\",\n      \"external_url\": \"https://ext.example.com/ref\",\n      \"title\": \"First Post\",\n      \"content_html\": \"<p>Hello HTML</p>\",\n      \"content_text\": \"Hello Plain\",\n      \"image\": \"https://example.org/hero.jpg\",\n      \"banner_image\": \"https://example.org/banner.jpg\",\n      \"date_published\": \"2020-01-24T23:46:57Z\",\n      \"date_modified\": \"2020-01-25T01:00:00Z\",\n      \"authors\": [{ \"name\": \"Item Author\", \"url\": \"https://example.org/item-a\" }],\n      \"tags\": [\"rust\", \"blood\"],\n      \"attachments\": [\n        { \"url\": \"https://example.org/ep1.mp3\", \"mime_type\": \"audio/mpeg\", \"title\": \"Audio\", \"size_in_bytes\": 4096 }\n      ]\n    },\n    {\n      \"id\": 2,\n      \"content_text\": \"Coerced numeric ID and inherited authors\"\n    }\n  ]\n}"
+
+    let feed: Feed = parse(jf)?
+    assert feed.feed_type == .Json
+    assert feed.title == .Some(Text.plain("Elastic Tech"))
+    assert feed.description == .Some(Text.plain("Engineering blog"))
+    assert feed.language == .Some("en-US")
+    assert feed.logo == .Some(Image.new("https://example.org/icon.png"))
+    assert feed.icon == .Some(Image.new("https://example.org/favicon.png"))
+    assert feed.links.len() == 2
+    assert feed.links[0].href == "https://example.org/"
+    assert feed.links[1].href == "https://example.org/feed.json"
+    // Deduplicated `author` + `authors`
+    assert feed.authors.len() == 2
+    assert feed.authors[0].name == .Some("Feed Author A")
+    assert feed.authors[0].uri == .Some("https://example.org/a")
+    assert feed.authors[1].name == .Some("Feed Author B")
+
+    assert feed.entries.len() == 2
+    let e0: view Entry = feed.entries[0]
+    assert e0.id == "post-1"
+    assert e0.links.len() == 3
+    assert e0.links[2].media_type == .Some("audio/mpeg")
+    assert e0.links[2].length == .Some(4096u64)
+    let .Some(c0) = e0.content else { assert false; return }
+    assert c0.content_type == "text/html"
+    assert c0.body == .Some("<p>Hello HTML</p>")
+    // `content_text` becomes summary when `content_html` is present and `summary` omitted
+    assert e0.summary == .Some(Text.plain("Hello Plain"))
+    assert e0.categories.len() == 2 && e0.categories[1].term == "blood"
+    assert e0.media.len() == 1
+    assert e0.media[0].content[0].url == .Some("https://example.org/hero.jpg")
+    assert e0.media[0].thumbnails[0].image.uri == "https://example.org/banner.jpg"
+    assert e0.authors.len() == 1 && e0.authors[0].name == .Some("Item Author")
+
+    // Second item: numeric id coerced to "2", content_text as content, inherits feed authors
+    let e1: view Entry = feed.entries[1]
+    assert e1.id == "2"
+    let .Some(c1) = e1.content else { assert false; return }
+    assert c1.content_type == "text/plain"
+    assert e1.authors.len() == 2
+    assert e1.authors[0].name == .Some("Feed Author A")
+}
+
+// -----------------------------------------------------------------------------
+// Encoding (ISO-8859-1), UTF-8 BOM, and error/robustness tests
+// -----------------------------------------------------------------------------
+
+test "feed_latin1_transcoding_and_errors" {
+    // Raw ISO-8859-1 RSS 2.0 containing `café` (0xE9)
+    let latin1: std.bytes.Bytes = std.bytes.Bytes.new()
+    latin1.push_str("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss version=\"2.0\"><channel><title>Caf")
+    latin1.push_byte(0xE9u8)
+    latin1.push_str(" Blog</title><link>https://cafe.example/</link></channel></rss>")
+    let f_lat: Feed = parse_bytes(latin1.view_of())?
+    assert f_lat.feed_type == .Rss2
+    assert f_lat.title == .Some(Text.plain("Café Blog"))
+
+    // Windows-1252 smart quote (0x92 -> ’) and euro (0x80 -> €)
+    let cp1252: std.bytes.Bytes = std.bytes.Bytes.new()
+    cp1252.push_str("<?xml version=\"1.0\" encoding=\"windows-1252\"?><rss version=\"2.0\"><channel><title>Bob")
+    cp1252.push_byte(0x92u8)
+    cp1252.push_str("s ")
+    cp1252.push_byte(0x80u8)
+    cp1252.push_str("5 Guide</title></channel></rss>")
+    let f_win: Feed = parse_bytes(cp1252.view_of())?
+    assert f_win.title == .Some(Text.plain("Bob’s €5 Guide"))
+
+    // UTF-8 BOM on JSON Feed 1.0
+    let bom_json: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_json.push_byte(0xEFu8)
+    bom_json.push_byte(0xBBu8)
+    bom_json.push_byte(0xBFu8)
+    bom_json.push_str("{\"version\":\"https://jsonfeed.org/version/1\",\"title\":\"BOM JSON\",\"items\":[]}")
+    let f_bom: Feed = parse_bytes(bom_json.view_of())?
+    assert f_bom.feed_type == .Json
+    assert f_bom.title == .Some(Text.plain("BOM JSON"))
+
+    // Unsupported JSON Feed version
+    let r_ver: Result<Feed, FeedError> = try parse("{\"version\":\"https://jsonfeed.org/version/99\",\"title\":\"Bad\"}")
+    assert match r_ver {
+        .Err(.UnsupportedJsonVersion { version }) => version == "https://jsonfeed.org/version/99",
+        _ => false,
+    }
+
+    // Non-feed XML root
+    let r_root: Result<Feed, FeedError> = try parse("<html><body>Not a feed</body></html>")
+    assert match r_root {
+        .Err(.NoFeedRoot) => true,
+        _ => false,
+    }
+
+    // Empty / garbage input
+    let r_empty: Result<Feed, FeedError> = try parse("   ")
+    assert match r_empty {
+        .Err(.NoFeedRoot) => true,
+        _ => false,
+    }
+
+    // Truncated XML
+    let r_trunc: Result<Feed, FeedError> = try parse("<rss version=\"2.0\"><channel><title>Unclosed")
+    assert match r_trunc {
+        .Err(.Xml { .. }) => true,
+        _ => false,
+    }
+
+    // Deeply nested XML exceeds depth guard cleanly (no stack overflow)
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_str("<feed>")
+    for _ in 0u64..70u64 { deep.push_str("<a>") }
+    for _ in 0u64..70u64 { deep.push_str("</a>") }
+    deep.push_str("</feed>")
+    let r_deep: Result<Feed, FeedError> = try parse_bytes(deep.view_of())
+    assert match r_deep {
+        .Err(.DepthExceeded { .. }) => true,
+        _ => false,
+    }
+}
+
+test "feed_mediarss_newscred_nesting_player_and_scope_inheritance" {
+    let atom_nc: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns:media=\"http://search.yahoo.com/mrss/\" xmlns=\"http://www.w3.org/2005/Atom\">\n  <id>example</id>\n  <entry>\n    <id>75ffea6b</id>\n    <title>The Day Off: Tampa</title>\n    <updated>2019-04-05T21:04:41+00:00</updated>\n    <media:rating>nonadult</media:rating>\n    <media:content url=\"https://www.example.com/photo.jpeg\" width=\"2048\" height=\"1365\" type=\"image/jpeg\">\n      <media:title type=\"plain\">media title</media:title>\n      <media:description type=\"plain\">media description</media:description>\n      <media:text type=\"plain\" start=\"0:00:05\" end=\"0:00:12.500\">media caption</media:text>\n      <media:credit>media credit</media:credit>\n    </media:content>\n    <media:thumbnail url=\"https://www.example.com/thumb?width=75&amp;height=75\" width=\"75\" height=\"75\"/>\n    <media:group>\n      <media:content type=\"video/mp4\" duration=\"120\">\n        <media:player url=\"https://player.example.com/embed/42\"/>\n      </media:content>\n    </media:group>\n  </entry>\n</feed>"
+
+    let feed: Feed = parse(atom_nc)?
+    assert feed.entries.len() == 1
+    assert feed.entries[0].media.len() == 2
+
+    let m0: MediaObject = feed.entries[0].media[0].clone()
+    assert m0.title == .Some(Text.plain("media title"))
+    assert m0.description == .Some(Text.plain("media description"))
+    assert m0.credits.len() == 1 && m0.credits[0].entity == "media credit"
+    assert m0.texts.len() == 1
+    assert m0.texts[0].text.content == "media caption"
+    assert m0.texts[0].start_ms == .Some(5000u64)
+    assert m0.texts[0].end_ms == .Some(12500u64)
+    assert m0.content[0].rating == .Some(MediaRating.new("urn:simple", "nonadult"))
+    assert m0.thumbnails[0].image.uri == "https://www.example.com/thumb?width=75&height=75"
+
+    // Child media:group inherits parent rating/credit/thumbnail and reads media:player url
+    let m1: MediaObject = feed.entries[0].media[1].clone()
+    assert m1.content.len() == 1
+    assert m1.content[0].url == .Some("https://player.example.com/embed/42")
+    assert m1.content[0].duration_ms == .Some(120000u64)
+    assert m1.content[0].rating == .Some(MediaRating.new("urn:simple", "nonadult"))
+    assert m1.credits.len() == 1 && m1.credits[0].entity == "media credit"
+}
+
+test "feed_rss2_comment_and_enclosure_deduplication_and_apple_trailers" {
+    let rss_apple: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<rss xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:media=\"http://search.yahoo.com/mrss/\" version=\"2.0\">\n  <channel>\n    <title>Latest Movie Trailers</title>\n    <link>https://trailers.apple.com/</link>\n    <lastBuildDate>Fri, 07 Feb 2020 07:30:28 PST</lastBuildDate>\n    <item>\n      <title>Vitalina Varela - Trailer</title>\n      <link>https://trailers.apple.com/trailers/vitalina</link>\n      <comments>https://trailers.apple.com/trailers/vitalina</comments>\n      <pubDate>Thu, 06 Feb 2020 00:00:00 PST</pubDate>\n      <enclosure url=\"https://cdn.example.com/video.mp4\" length=\"5000\" type=\"video/mp4\"/>\n      <media:content url=\"https://cdn.example.com/video.mp4\" fileSize=\"5000\" type=\"video/mp4\"/>\n      <media:content url=\"https://cdn.example.com/poster.jpg\" type=\"image/jpeg\"/>\n    </item>\n  </channel>\n</rss>"
+
+    let feed: Feed = parse(rss_apple)?
+    assert feed.updated == .Some(web_feeds.DateTime.utc(2020, 2, 7, 15, 30, 28))
+    let e: Entry = feed.entries[0].clone()
+    assert e.published == .Some(web_feeds.DateTime.utc(2020, 2, 6, 8, 0, 0))
+    // Comment link duplicating entry link was cleaned out
+    assert e.links.len() == 1
+    // Duplicate enclosure URL deduplicated against media:content, distinct poster kept
+    assert e.media.len() == 1
+    assert e.media[0].content.len() == 2
+}
+
+test "feed_xml_base_nested_resolution_and_length_limit" {
+    let xml_nested: str = "<feed xmlns=\"http://www.w3.org/2005/Atom\" xml:base=\"http://1.example.com/blog/\">\n  <id>b1</id>\n  <entry xml:base=\"2026/\">\n    <id>e1</id>\n    <link href=\"hello.html\"/>\n  </entry>\n  <entry xml:base=\"http://2.example.com/news/\">\n    <id>e2</id>\n    <link href=\"../story.html\"/>\n  </entry>\n</feed>"
+
+    let feed: Feed = parse(xml_nested)?
+    assert feed.entries[0].links[0].href == "http://1.example.com/blog/2026/hello.html"
+    assert feed.entries[1].links[0].href == "http://2.example.com/story.html"
+
+    // Overlong xml:base (> 1024 bytes) fails cleanly
+    let long_base: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_base.push_str("<feed xml:base=\"http://example.com/?q=")
+    for _ in 0u64..1025u64 { long_base.push_byte('a') }
+    long_base.push_str("\"></feed>")
+    let r_long: Result<Feed, FeedError> = try parse_bytes(long_base.view_of())
+    assert match r_long {
+        .Err(.Xml { .. }) => true,
+        _ => false,
+    }
+}

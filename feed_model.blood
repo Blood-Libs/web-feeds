@@ -1,0 +1,684 @@
+/// Unified syndication feed data model inspired by `feed-rs`, shared across RSS 0.9x/1.0/2.0,
+/// Atom 0.3/1.0, and JSON Feed 1.0/1.1, plus email/person, NPT/iTunes duration, URI resolution,
+/// and deterministic ID helpers.
+namespace web_feeds.feed
+
+/// Detected syndication format.
+@derive(Copy, Eq, Hash, Show)
+pub enum FeedType {
+    Atom03
+    Atom
+    Rss0
+    Rss1
+    Rss2
+    Json
+}
+
+/// Failure returned when parsing a feed fails.
+@derive(Eq, Show)
+pub enum FeedError {
+    NoFeedRoot
+    Xml { at: u64, message: str }
+    Json { at: u64, message: str }
+    UnsupportedJsonVersion { version: str }
+    UnknownMimeType { at: u64, mime: str }
+    InvalidBaseUri { uri: str }
+    DepthExceeded { at: u64, limit: u64 }
+}
+
+/// Options controlling feed parsing behavior.
+@derive(Eq, Show)
+pub struct ParseOptions {
+    /// Optional base URI (e.g. feed fetch URL) used to resolve relative links and `xml:base`.
+    pub base_uri: Option<str>
+}
+
+/// Default `ParseOptions` (no base URI).
+pub fn ParseOptions.standard() -> ParseOptions {
+    ParseOptions { base_uri: .None }
+}
+
+/// Textual content (title, summary, description, rights) with MIME type.
+@derive(Eq, Show)
+pub struct Text {
+    pub content_type: str
+    pub src: Option<str>
+    pub content: str
+}
+
+/// Plain text (`text/plain`), trimmed.
+pub fn Text.plain(content: str) -> Text {
+    Text { content_type: "text/plain", src: .None, content: content.trim() }
+}
+
+/// HTML text (`text/html`), trimmed.
+pub fn Text.html(content: str) -> Text {
+    Text { content_type: "text/html", src: .None, content: content.trim() }
+}
+
+/// XHTML text (`application/xhtml+xml`), trimmed.
+pub fn Text.xhtml(content: str) -> Text {
+    Text { content_type: "application/xhtml+xml", src: .None, content: content.trim() }
+}
+
+/// Semantic target of a link when known.
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkTarget {
+    Comments
+    CommentsFeed
+}
+
+/// A link to a web resource, enclosure, comments page, or attachment.
+@derive(Eq, Show)
+pub struct Link {
+    pub href: str
+    pub target: Option<LinkTarget>
+    pub rel: Option<str>
+    pub media_type: Option<str>
+    pub href_lang: Option<str>
+    pub title: Option<str>
+    pub length: Option<u64>
+}
+
+/// Build a `Link`, resolving `href` against `base` when relative.
+pub fn Link.new(href: str, base: Option<str>) -> Link {
+    let resolved: str = resolve_uri(href.trim(), base)
+    Link {
+        href: resolved,
+        target: .None,
+        rel: .None,
+        media_type: .None,
+        href_lang: .None,
+        title: .None,
+        length: .None,
+    }
+}
+
+/// Author, contributor, managing editor, or webmaster.
+@derive(Eq, Show)
+pub struct Person {
+    pub name: Option<str>
+    pub uri: Option<str>
+    pub email: Option<str>
+    pub role: Option<str>
+}
+
+/// Empty `Person`.
+pub fn Person.empty() -> Person {
+    Person { name: .None, uri: .None, email: .None, role: .None }
+}
+
+/// Parse an RSS/feed person string that may contain a name, an email address, or both
+/// in common formats (`First Last <user@example.com>`, `user@example.com (First Last)`,
+/// `Name (mailto:user@example.com)`, `«user@example.com» Name`, `user@example.com（Name）`).
+pub fn Person.parse(raw: str) -> Person {
+    parse_person_name_email(raw)
+}
+
+/// Classification category or tag (supports nested iTunes subcategories).
+@derive(Eq, Show)
+pub struct Category {
+    pub term: str
+    pub scheme: Option<str>
+    pub label: Option<str>
+    pub subcategories: Vec<Category>
+}
+
+/// Construct a `Category` with trimmed `term`.
+pub fn Category.new(term: str) -> Category {
+    Category { term: term.trim(), scheme: .None, label: .None, subcategories: [] }
+}
+
+/// Inline or externally linked full content of an entry.
+@derive(Eq, Show)
+pub struct Content {
+    pub body: Option<str>
+    pub content_type: str
+    pub length: Option<u64>
+    pub src: Option<Link>
+}
+
+/// Empty default `Content` (`text/plain`).
+pub fn Content.empty() -> Content {
+    Content { body: .None, content_type: "text/plain", length: .None, src: .None }
+}
+
+/// Feed generator tool metadata.
+@derive(Eq, Show)
+pub struct Generator {
+    pub content: str
+    pub uri: Option<str>
+    pub version: Option<str>
+}
+
+/// Construct a `Generator` with trimmed content.
+pub fn Generator.new(content: str) -> Generator {
+    Generator { content: content.trim(), uri: .None, version: .None }
+}
+
+/// Feed icon, logo, or thumbnail image.
+@derive(Eq, Show)
+pub struct Image {
+    pub uri: str
+    pub title: Option<str>
+    pub link: Option<Link>
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub description: Option<str>
+}
+
+/// Construct an `Image` from its URI.
+pub fn Image.new(move uri: str) -> Image {
+    Image { uri, title: .None, link: .None, width: .None, height: .None, description: .None }
+}
+
+/// Content rating from MediaRSS (`media:rating`) or iTunes (`itunes:explicit`).
+@derive(Eq, Show)
+pub struct MediaRating {
+    pub urn: str
+    pub value: str
+}
+
+/// Construct a `MediaRating` with explicit URN and value.
+pub fn MediaRating.new(move urn: str, move value: str) -> MediaRating {
+    MediaRating { urn, value }
+}
+
+/// Credit line from MediaRSS (`media:credit`) or iTunes (`itunes:author`).
+@derive(Eq, Show)
+pub struct MediaCredit {
+    pub entity: str
+    pub role: Option<str>
+    pub scheme: Option<str>
+}
+
+/// Construct a `MediaCredit` for `entity`.
+pub fn MediaCredit.new(move entity: str) -> MediaCredit {
+    MediaCredit { entity, role: .None, scheme: .None }
+}
+
+/// Engagement statistics from `<media:community>`.
+@derive(Eq, Show)
+pub struct MediaCommunity {
+    pub stars_avg: Option<f64>
+    pub stars_count: Option<u64>
+    pub stars_min: Option<u64>
+    pub stars_max: Option<u64>
+    pub stats_views: Option<u64>
+    pub stats_favorites: Option<u64>
+}
+
+/// Empty `MediaCommunity`.
+pub fn MediaCommunity.empty() -> MediaCommunity {
+    MediaCommunity {
+        stars_avg: .None,
+        stars_count: .None,
+        stars_min: .None,
+        stars_max: .None,
+        stats_views: .None,
+        stats_favorites: .None,
+    }
+}
+
+/// One media asset from `<media:content>`, `<enclosure>`, or JSON Feed `image`.
+@derive(Eq, Show)
+pub struct MediaContent {
+    pub url: Option<str>
+    pub content_type: Option<str>
+    pub height: Option<u32>
+    pub width: Option<u32>
+    /// Playback duration in milliseconds.
+    pub duration_ms: Option<u64>
+    pub size: Option<u64>
+    pub rating: Option<MediaRating>
+}
+
+/// Empty `MediaContent`.
+pub fn MediaContent.empty() -> MediaContent {
+    MediaContent {
+        url: .None,
+        content_type: .None,
+        height: .None,
+        width: .None,
+        duration_ms: .None,
+        size: .None,
+        rating: .None,
+    }
+}
+
+/// Thumbnail image from `<media:thumbnail>`, `<itunes:image>`, or JSON Feed `banner_image`.
+@derive(Eq, Show)
+pub struct MediaThumbnail {
+    pub image: Image
+    /// Timestamp offset represented by this thumbnail in milliseconds.
+    pub time_ms: Option<u64>
+}
+
+/// Construct a `MediaThumbnail`.
+pub fn MediaThumbnail.new(move image: Image) -> MediaThumbnail {
+    MediaThumbnail { image, time_ms: .None }
+}
+
+/// Transcript / caption fragment from `<media:text>`.
+@derive(Eq, Show)
+pub struct MediaText {
+    pub text: Text
+    pub start_ms: Option<u64>
+    pub end_ms: Option<u64>
+}
+
+/// Podcast season number (`itunes:season` / `podcast:season`).
+@derive(Eq, Show)
+pub struct Season {
+    pub name: Option<str>
+    pub number: u32
+}
+
+/// Podcast episode number (`itunes:episode` / `podcast:episode`).
+@derive(Eq, Show)
+pub struct Episode {
+    pub display: Option<str>
+    pub number: f64
+}
+
+@derive(Copy, Eq, Show)
+priv enum MediaSource {
+    Rss
+    MediaRss
+    Itunes
+    JsonFeed
+}
+
+/// Unified media attachment group combining MediaRSS, RSS `<enclosure>`, iTunes, and JSON Feed media.
+@derive(Eq, Show)
+pub struct MediaObject {
+    priv source: Option<MediaSource>
+    pub title: Option<Text>
+    pub content: Vec<MediaContent>
+    /// Duration in milliseconds (e.g. from `itunes:duration`).
+    pub duration_ms: Option<u64>
+    pub thumbnails: Vec<MediaThumbnail>
+    pub texts: Vec<MediaText>
+    pub description: Option<Text>
+    pub community: Option<MediaCommunity>
+    pub credits: Vec<MediaCredit>
+    pub season: Option<Season>
+    pub episode: Option<Episode>
+}
+
+/// Empty `MediaObject`.
+pub fn MediaObject.empty() -> MediaObject {
+    MediaObject {
+        source: .None,
+        title: .None,
+        content: [],
+        duration_ms: .None,
+        thumbnails: [],
+        texts: [],
+        description: .None,
+        community: .None,
+        credits: [],
+        season: .None,
+        episode: .None,
+    }
+}
+
+priv fn media_object_with_source(src: MediaSource) -> MediaObject {
+    let m: MediaObject = MediaObject.empty()
+    m.source = .Some(src)
+    m
+}
+
+priv fn media_object_is_not_empty(m: MediaObject) -> bool {
+    m.title is .Some(_)
+        || m.description is .Some(_)
+        || !m.content.is_empty()
+        || !m.thumbnails.is_empty()
+        || !m.texts.is_empty()
+        || m.duration_ms is .Some(_)
+        || !m.credits.is_empty()
+        || m.season is .Some(_)
+        || m.episode is .Some(_)
+}
+
+/// One item/entry inside a syndication feed.
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: str
+    pub title: Option<Text>
+    pub updated: Option<web_feeds.DateTime>
+    pub authors: Vec<Person>
+    pub content: Option<Content>
+    pub links: Vec<Link>
+    pub summary: Option<Text>
+    pub categories: Vec<Category>
+    pub contributors: Vec<Person>
+    pub published: Option<web_feeds.DateTime>
+    pub source: Option<str>
+    pub rights: Option<Text>
+    pub media: Vec<MediaObject>
+    pub language: Option<str>
+    pub base: Option<str>
+}
+
+/// Empty `Entry`.
+pub fn Entry.empty() -> Entry {
+    Entry {
+        id: "",
+        title: .None,
+        updated: .None,
+        authors: [],
+        content: .None,
+        links: [],
+        summary: .None,
+        categories: [],
+        contributors: [],
+        published: .None,
+        source: .None,
+        rights: .None,
+        media: [],
+        language: .None,
+        base: .None,
+    }
+}
+
+/// Unified parsed feed (RSS 0.9x/1.0/2.0, Atom 0.3/1.0, JSON Feed 1.0/1.1).
+@derive(Eq, Show)
+pub struct Feed {
+    pub feed_type: FeedType
+    pub id: str
+    pub title: Option<Text>
+    pub updated: Option<web_feeds.DateTime>
+    pub authors: Vec<Person>
+    pub description: Option<Text>
+    pub links: Vec<Link>
+    pub categories: Vec<Category>
+    pub contributors: Vec<Person>
+    pub generator: Option<Generator>
+    pub icon: Option<Image>
+    pub language: Option<str>
+    pub logo: Option<Image>
+    pub published: Option<web_feeds.DateTime>
+    pub rating: Option<MediaRating>
+    pub rights: Option<Text>
+    pub ttl: Option<u32>
+    pub entries: Vec<Entry>
+}
+
+/// Construct an empty `Feed` with `feed_type`.
+pub fn Feed.new(feed_type: FeedType) -> Feed {
+    Feed {
+        feed_type,
+        id: "",
+        title: .None,
+        updated: .None,
+        authors: [],
+        description: .None,
+        links: [],
+        categories: [],
+        contributors: [],
+        generator: .None,
+        icon: .None,
+        language: .None,
+        logo: .None,
+        published: .None,
+        rating: .None,
+        rights: .None,
+        ttl: .None,
+        entries: [],
+    }
+}
+
+/// Resolve `raw` against an optional `base` URL via WHATWG `std.url`. Falls back to `raw` if
+/// neither parses cleanly.
+pub fn resolve_uri(raw: str, base: Option<str>) -> str {
+    let trimmed: view str = raw.trim_view()
+    if trimmed.is_empty() { return "" }
+    let parsed_abs: Option<str> = try {
+        let u: std.url.Url = std.url.parse(trimmed)?
+        .Some(u.text)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed_abs is .Some(u) { return u }
+    if base is .Some(b) {
+        let resolved: Option<str> = try {
+            let u: std.url.Url = std.url.resolve(b, trimmed)?
+            .Some(u.text)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if resolved is .Some(u) { return u }
+    }
+    trimmed.to_owned()
+}
+
+/// Deterministic 32-hex-char BLAKE3-derived ID for feeds or entries missing an explicit ID.
+priv fn generate_deterministic_id(
+    links: Vec<Link>,
+    title: Option<Text>,
+    base_uri: Option<str>,
+    fallback_tag: str,
+) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    if !links.is_empty() {
+        h.update(links[0].href)
+        if title is .Some(t) {
+            h.update(t.content)
+        }
+    } else if base_uri is .Some(u) {
+        h.update(u)
+        if title is .Some(t) {
+            h.update(t.content)
+        }
+    } else {
+        h.update(fallback_tag)
+        if title is .Some(t) {
+            h.update(t.content)
+        }
+    }
+    let digest: [u8; 32] = h.finish()
+    hex_lower(digest[0..16])
+}
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv fn hex_lower(bs: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len * 2u64)
+    for b in bs {
+        out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parse Normal Play Time (MediaRSS `H:MM:SS(.frac)` or `S(.frac)`) into milliseconds.
+pub fn parse_npt_ms(text: str) -> Option<u64> {
+    let s: view str = text.trim_view()
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n == 0u64 { return .None }
+
+    // Try H+:MM:SS(.f+)?
+    let i: u64 = 0u64
+    let first_start: u64 = 0u64
+    while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
+    if i == first_start { return .None }
+
+    if i + 6u64 <= n && bs[i] == ':' && std.text.is_ascii_digit(bs[i + 1u64])
+        && std.text.is_ascii_digit(bs[i + 2u64]) && bs[i + 3u64] == ':'
+        && std.text.is_ascii_digit(bs[i + 4u64]) && std.text.is_ascii_digit(bs[i + 5u64]) {
+        let hours: u64 = parse_u64_clamped(bs[first_start..i], 4294967295u64)
+        let mins: u64 = parse_u64_clamped(bs[i + 1u64..i + 3u64], 59u64)
+        let secs: u64 = parse_u64_clamped(bs[i + 4u64..i + 6u64], 59u64)
+        let base_secs: u64 = hours * 3600u64 + mins * 60u64 + secs
+        let ms: u64 = parse_frac_ms(bs, i + 6u64)
+        return .Some(saturating_secs_plus_ms(base_secs, ms))
+    }
+
+    // Fallback: npt-sec `S+(.f+)?`
+    let secs: u64 = parse_u64_or_zero(bs[first_start..i])
+    let ms: u64 = parse_frac_ms(bs, i)
+    .Some(saturating_secs_plus_ms(secs, ms))
+}
+
+/// Parse Apple `<itunes:duration>`: accepts `HH:MM:SS`, `H:MM:SS`, `MM:SS`, `M:SS`, or seconds
+/// (optional fractional seconds), returning duration in milliseconds.
+pub fn parse_itunes_duration_ms(text: str) -> Option<u64> {
+    let s: view str = text.trim_view()
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n == 0u64 { return .None }
+
+    // Exact `M+:SS` (anchored so `H:MM:SS` falls through to `parse_npt_ms`)
+    let i: u64 = 0u64
+    while i < n && std.text.is_ascii_digit(bs[i]) { i += 1u64 }
+    if i > 0u64 && i + 3u64 == n && bs[i] == ':'
+        && std.text.is_ascii_digit(bs[i + 1u64]) && std.text.is_ascii_digit(bs[i + 2u64]) {
+        let mins: u64 = parse_u64_clamped(bs[0..i], 4294967295u64)
+        let secs: u64 = parse_u64_clamped(bs[i + 1u64..i + 3u64], 59u64)
+        return .Some((mins * 60u64 + secs) * 1000u64)
+    }
+
+    parse_npt_ms(s)
+}
+
+priv fn parse_u64_or_zero(bs: [u8]) -> u64 {
+    let s: str = std.text.from_utf8_lossy(bs)
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn parse_u64_clamped(bs: [u8], max_val: u64) -> u64 {
+    let v: u64 = parse_u64_or_zero(bs)
+    if v > max_val { max_val } else { v }
+}
+
+priv fn parse_frac_ms(bs: [u8], at: u64) -> u64 {
+    if at >= bs.len || bs[at] != '.' { return 0u64 }
+    let i: u64 = at + 1u64
+    let digits: [u64; 3] = [0u64, 0u64, 0u64]
+    let k: u64 = 0u64
+    while i < bs.len && std.text.is_ascii_digit(bs[i]) {
+        if k < 3u64 {
+            digits[k] = (bs[i] - '0').to_u64()
+            k += 1u64
+        }
+        i += 1u64
+    }
+    if k == 0u64 { return 0u64 }
+    digits[0] * 100u64 + digits[1] * 10u64 + digits[2]
+}
+
+priv fn saturating_secs_plus_ms(secs: u64, ms: u64) -> u64 {
+    let max_secs: u64 = (std.u64.MAX - ms) / 1000u64
+    if secs > max_secs { std.u64.MAX } else { secs * 1000u64 + ms }
+}
+
+/// Extract optional name and email from an RSS contact string (`First Last <a@b.com>`,
+/// `a@b.com (First Last)`, `Name (mailto:a@b.com)`, `«a@b.com» Name`, etc.).
+priv fn parse_person_name_email(raw: str) -> Person {
+    let bs: [u8] = raw
+    let n: u64 = bs.len
+    if find_email_span(bs) is .Some((em_start, em_end)) {
+        let email: str = std.text.from_utf8_lossy(bs[em_start..em_end])
+
+        // Strip optional `mailto:` directly preceding email
+        let pre_end: u64 = em_start
+        if pre_end >= 7u64 {
+            let maybe_mailto: str = std.text.from_utf8_lossy(bs[pre_end - 7u64..pre_end])
+            if std.text.eq_ignore_ascii_case(maybe_mailto, "mailto:") {
+                pre_end -= 7u64
+            }
+        }
+
+        let prefix: str = strip_person_delims(std.text.from_utf8_lossy(bs[0..pre_end]))
+        let suffix: str = strip_person_delims(std.text.from_utf8_lossy(bs[em_end..n]))
+        let chosen: str = if prefix.len() > suffix.len() { prefix } else { suffix }
+        let name: Option<str> = if chosen.is_empty() { .None } else { .Some(chosen) }
+        return Person { name, uri: .None, email: .Some(email), role: .None }
+    }
+
+    let trimmed: str = raw.trim()
+    let name: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    Person { name, uri: .None, email: .None, role: .None }
+}
+
+priv fn find_email_span(bs: [u8]) -> Option<(u64, u64)> {
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '@' && i > 0u64 && i + 1u64 < n {
+            // Walk left over valid email local-part chars `[A-Za-z0-9._%+-]`
+            let lo: u64 = i
+            while lo > 0u64 && is_email_local_byte(bs[lo - 1u64]) {
+                lo -= 1u64
+            }
+            // Walk right over valid domain chars `[A-Za-z0-9.-]`
+            let hi: u64 = i + 1u64
+            while hi < n && is_email_domain_byte(bs[hi]) {
+                hi += 1u64
+            }
+            // Trim trailing dots from domain
+            while hi > i + 1u64 && bs[hi - 1u64] == '.' {
+                hi -= 1u64
+            }
+            if lo < i && valid_email_domain(bs[i + 1u64..hi]) {
+                return .Some((lo, hi))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_email_local_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+}
+
+priv fn is_email_domain_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '.' || b == '-'
+}
+
+/// Domain must contain at least one `.` with a TLD of at least 2 ASCII letters.
+priv fn valid_email_domain(dom: [u8]) -> bool {
+    if dom.len < 4u64 { return false }
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < dom.len {
+        if dom[i] == '.' { last_dot = .Some(i) }
+        i += 1u64
+    }
+    let .Some(dot_pos) = last_dot else { return false }
+    if dot_pos == 0u64 { return false }
+    let tld_len: u64 = dom.len - (dot_pos + 1u64)
+    if tld_len < 2u64 { return false }
+    let k: u64 = dot_pos + 1u64
+    while k < dom.len {
+        if !std.text.is_ascii_alpha(dom[k]) { return false }
+        k += 1u64
+    }
+    true
+}
+
+/// Remove email framing delimiters (`< > ( ) [ ] « » （ ） ［ ］`) and trim whitespace.
+priv fn strip_person_delims(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        let is_delim: bool = cp == '<' || cp == '>'
+            || cp == '(' || cp == ')'
+            || cp == '[' || cp == ']'
+            || cp == 0x00ABu32 || cp == 0x00BBu32 // « »
+            || cp == 0xFF08u32 || cp == 0xFF09u32 // （ ）
+            || cp == 0xFF3Bu32 || cp == 0xFF3Du32 // ［ ］
+        if !is_delim {
+            let u8buf: [u8; 4] = [0u8; 4]
+            let n: u64 = std.bytes.encode_utf8_at(mut u8buf, 0u64, cp) ?? 0u64
+            out.push_bytes(u8buf[0..n])
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
