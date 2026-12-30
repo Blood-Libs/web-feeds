@@ -1,7 +1,7 @@
 # `web_feeds`
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/web-feeds@v0.1.0 --name web_feeds` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/web-feeds@v0.2.0 --name web_feeds` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure Blood (`v0.0.26`) Web Standards library with **`caps: []`** and **`0 unsafe`** (zero I/O,
@@ -184,24 +184,25 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `feed-rs` 3.1.1 + `texting_robots` 0.2.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`11895379030403205374`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `feed-rs` 3.1.1 + `texting_robots` 0.2.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`11895379030403205374`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse RSS 2.0 (100 items) + Atom 1.0 (100 entries) + JSON Feed 1.1 (80 items), plus parse a 200-rule `robots.txt` and evaluate 300 URLs across 3 user-agents (253 KiB bundle).
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 1.006 ms/call | 3.558 ms/call | **Blood 3.54× faster** |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 3780 KiB | 6432 KiB | -41% |
-| **Native ELF binary** (stripped release) | 702.8 KiB | 2883.9 KiB | -76% |
-| **Release build time** (cold) | 8.4s | 26.7s | 3.2× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 1.842 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 570.8 KiB / **219.2 KiB** | N/A | Freestanding Blood only |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 370.3 KiB / **167.6 KiB** | N/A | Freestanding Blood only |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0` (2.31s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.690 ms/call | 3.444 ms/call | **Blood 4.99× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `1.006 ms` → **`0.690 ms`** | — | **1.46× faster** (1.42× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 3440 KiB | 6428 KiB | -46% |
+| **Native ELF binary** (stripped release) | 770.0 KiB | 2883.9 KiB | -73% |
+| **Release build time** (cold) | 5.0s | 15.1s | 3.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.301 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 618.2 KiB / **230.8 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 396.2 KiB / **177.4 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0` (2.58s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Blood is 3.54× faster than Rust natively with 76% smaller ELF and 41% lower RSS, and compiles cleanly to freestanding WASM32 (`167.6 KiB` Oz gz, 0 host imports). Upstream `feed-rs` does not compile on freestanding `wasm32-unknown-unknown` because it unconditionally depends on `uuid` v4 (`getrandom`).
+> **Honest note:** In `v0.2.0`, streaming `std.json.Pull`, SIMD XML/robots scanning, static namespace interning, and zero-alloc RFC 2822/3339 date parsing sped up Blood to `0.690 ms` — **4.99× faster than Rust natively**, with 73% smaller ELF and 46% lower RSS, plus freestanding WASM32 (`0` host imports; upstream `feed-rs` fails freestanding WASM due to `uuid`/`getrandom`).
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
