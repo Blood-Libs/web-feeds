@@ -1,5 +1,7 @@
 # `web_feeds`
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/web-feeds.svg)](https://bloodpkg.org/pkg/blood-libs/web-feeds/)
+
 <!-- blood-libs:install:start -->
 > **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/web-feeds@v0.2.0 --name web_feeds` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
