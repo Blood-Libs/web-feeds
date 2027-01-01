@@ -1,0 +1,28 @@
+# web-feeds (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RSS/Atom/JSON Feed parser, RFC 9309 robots.txt, and Sitemap XML kit
+
+- Version: v0.2.0
+- Package name: web_feeds
+- Install: `blood pkg add github:Blood-Libs/web-feeds@v0.2.0 --name web_feeds`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/web-feeds
+- Docs: https://blood-libs.github.io/web-feeds/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.690 ms vs Rust 3.444 ms (4.99x Rust/Blood)
+- WASM32: Blood 1.301 ms (Rust N/A freestanding)
+- Native ELF: Blood 770.0 KiB vs Rust 2883.9 KiB (-73%)
+- Peak RSS: Blood 3440 KiB vs Rust 6428 KiB (-46%)
+
+## Modules (7 source files, 7654 LOC, 23 pub fn)
+- `date.blood` (759 LOC, 2 pub fn, 1 pub types)
+- `feed_media.blood` (680 LOC, 0 pub fn, 0 pub types)
+- `feed_model.blood` (840 LOC, 3 pub fn, 22 pub types)
+- `feed_parser.blood` (1593 LOC, 3 pub fn, 0 pub types)
+- `robots.blood` (917 LOC, 6 pub fn, 7 pub types)
+- `sitemap.blood` (722 LOC, 7 pub fn, 12 pub types)
+- `xml_dom.blood` (700 LOC, 2 pub fn, 5 pub types)
